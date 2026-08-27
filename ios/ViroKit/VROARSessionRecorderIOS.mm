@@ -37,6 +37,7 @@ VROARSessionRecorderIOS::VROARSessionRecorderIOS() :
     _videoWriterInput(nil),
     _videoAdaptor(nil),
     _loggedPixelFormatMismatch(false),
+    _recordVideo(true),
     _videoDisabled(false),
     _videoWidth(0),
     _videoHeight(0),
@@ -73,7 +74,11 @@ bool VROARSessionRecorderIOS::start(const VROARRecordingConfig &config,
     _startTimestamp = 0;
     _wroteHeader = false;
     _loggedPixelFormatMismatch = false;
-    _videoDisabled = false;
+    // Pose-only mode rides the existing video-failure path: with video
+    // disabled from the first frame, recordFrame() never grabs the pixel
+    // buffer, never creates a writer, and writes a pose for every frame.
+    _recordVideo = config.recordVideo;
+    _videoDisabled = !config.recordVideo;
     _videoWidth = 0;
     _videoHeight = 0;
     _lastFrameTimestamp = 0;
@@ -224,15 +229,27 @@ void VROARSessionRecorderIOS::writeHeaderIfNeeded(ARFrame *frame) {
     matrix_float3x3 intrinsics = frame.camera.intrinsics;
     CGSize res = frame.camera.imageResolution;
 
-    char buf[512];
+    // Boot↔wall mapping: every `t` in this file is on the device boot clock
+    // (ARFrame / CoreMotion). clock.wall_ms is the epoch time of the same
+    // instant clock.t_ns names, so a consumer can align the sidecar against
+    // any wall-clock bracket (e.g. the rendered-take recorder's meta.json)
+    // by arithmetic instead of start/stop bracket guessing.
+    double bootNow = [[NSProcessInfo processInfo] systemUptime];
+    double wallMsAtFrame = [[NSDate date] timeIntervalSince1970] * 1000.0
+        - (bootNow - frame.timestamp) * 1000.0;
+
+    char buf[768];
     // Extrinsics default to identity — a safe fallback per the plan; iOS
     // does not expose a per-device IMU/camera calibration to do better here.
     snprintf(buf, sizeof(buf),
         "{\"type\":\"header\",\"intrinsics\":{\"fx\":%.4f,\"fy\":%.4f,\"cx\":%.4f,\"cy\":%.4f,\"width\":%d,\"height\":%d},"
-        "\"extrinsics\":{\"q_imu_cam\":[0,0,0,1],\"p_imu_cam\":[0,0,0],\"time_offset\":0.0}}",
+        "\"extrinsics\":{\"q_imu_cam\":[0,0,0,1],\"p_imu_cam\":[0,0,0],\"time_offset\":0.0},"
+        "\"clock\":{\"t_ns\":%lld,\"wall_ms\":%.3f},\"video\":%s}",
         intrinsics.columns[0][0], intrinsics.columns[1][1],
         intrinsics.columns[2][0], intrinsics.columns[2][1],
-        (int)res.width, (int)res.height);
+        (int)res.width, (int)res.height,
+        (long long)(frame.timestamp * 1e9), wallMsAtFrame,
+        _recordVideo ? "true" : "false");
 
     std::lock_guard<std::mutex> lock(_sidecarMutex);
     _sidecar << buf << "\n";
@@ -329,7 +346,9 @@ void VROARSessionRecorderIOS::recordFrame(ARFrame *frame) {
 
     writeHeaderIfNeeded(frame);
 
-    CVPixelBufferRef pixelBuffer = frame.capturedImage;
+    // Config-off and mid-session failure share one gate: no buffer, no
+    // writer creation, and the unpaired-pose rule at the bottom applies.
+    CVPixelBufferRef pixelBuffer = _videoDisabled ? nil : frame.capturedImage;
     bool appended = false;
     if (pixelBuffer) {
         if (CVPixelBufferGetPixelFormatType(pixelBuffer) != kExpectedPixelFormat) {
