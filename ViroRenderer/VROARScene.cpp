@@ -300,6 +300,8 @@ void VROARScene::setWorldMeshEnabled(bool enabled) {
         // Create world mesh manager with our physics world
         _worldMesh = std::make_shared<VROARWorldMesh>(getPhysicsWorld());
         _worldMesh->setConfig(_worldMeshConfig);
+        // Coverage skin (Polycam-style) renders into this scene's root.
+        _worldMesh->setCoverageScene(shared_from_this());
 
         // Set up callback to notify delegate
         std::weak_ptr<VROARSceneDelegate> weakDelegate = _delegate;

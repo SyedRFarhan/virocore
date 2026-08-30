@@ -40,6 +40,9 @@
 #include "VROMaterial.h"
 #include "VROShapeUtils.h"
 #include "VROData.h"
+#include "VROShaderModifier.h"
+#include "VROUniform.h"
+#include "VROTime.h"
 #include <btBulletDynamicsCommon.h>
 #include <unordered_map>
 #include <algorithm>
@@ -62,6 +65,10 @@ static VROWorldMeshSource sourceFromMeshTag(const std::string& tag) {
 
 VROARWorldMesh::VROARWorldMesh(std::shared_ptr<VROPhysicsWorld> physicsWorld)
     : _physicsWorld(physicsWorld) {
+    // Time base for the coverage shader's per-vertex birth channel: seconds
+    // since construction stay small enough for float32 precision, unlike
+    // absolute epoch milliseconds.
+    _coverageStartMs = VROTimeCurrentMillis();
 }
 
 VROARWorldMesh::~VROARWorldMesh() {
@@ -92,6 +99,12 @@ void VROARWorldMesh::setEnabled(bool enabled) {
     } else {
         // Remove from physics world when disabled
         removeFromPhysicsWorld();
+        // The coverage skin belongs to the enabled feature too.
+        if (_coverageNode) {
+            _coverageNode->removeFromParentNode();
+            _coverageNode.reset();
+            _lastCoverageTriangles = -1;
+        }
     }
 
     pinfo("VROARWorldMesh: %s", _enabled ? "enabled" : "disabled");
@@ -127,6 +140,7 @@ void VROARWorldMesh::updateFromFrame(const std::unique_ptr<VROARFrame>& frame) {
         _lastDepthTimeMs = getCurrentTimeMs();
         applyMeshToPhysics(mesh);
         notifySubscribers(mesh);
+        updateCoverageVisual(mesh);
     } else if (isMeshStale()) {
         pinfo("VROARWorldMesh: no mesh source available, mesh is stale");
     }
@@ -156,6 +170,7 @@ void VROARWorldMesh::forceUpdate(const std::unique_ptr<VROARFrame>& frame) {
         _lastUpdateTimeMs = getCurrentTimeMs();
         applyMeshToPhysics(mesh);
         notifySubscribers(mesh);
+        updateCoverageVisual(mesh);
     }
 }
 
@@ -723,4 +738,255 @@ std::shared_ptr<VROGeometry> VROARWorldMesh::buildOcclusionGeometry(std::shared_
         sources, std::vector<std::shared_ptr<VROGeometryElement>>{element});
     geometry->setMaterials({material});
     return geometry;
+}
+
+// ─── Coverage skin (Polycam-style) ────────────────────────────────────────────
+
+void VROARWorldMesh::setCoverageScene(std::shared_ptr<VROScene> scene) {
+    _coverageScene = scene;
+}
+
+static uint64_t coverageCellKey(const VROVector3f &v, float cellSize) {
+    // 21 bits per axis, biased positive: covers ±150km of world at 15cm cells.
+    int64_t x = (int64_t)floorf(v.x / cellSize) + (1 << 20);
+    int64_t y = (int64_t)floorf(v.y / cellSize) + (1 << 20);
+    int64_t z = (int64_t)floorf(v.z / cellSize) + (1 << 20);
+    return ((uint64_t)(x & 0x1FFFFF) << 42) |
+           ((uint64_t)(y & 0x1FFFFF) << 21) |
+            (uint64_t)(z & 0x1FFFFF);
+}
+
+void VROARWorldMesh::updateCoverageVisual(std::shared_ptr<VROARDepthMesh> mesh) {
+    if (!_config.coverageDrawEnabled) {
+        if (_coverageNode) {
+            _coverageNode->removeFromParentNode();
+            _coverageNode.reset();
+            _lastCoverageTriangles = -1;
+        }
+        return;
+    }
+    std::shared_ptr<VROScene> scene = _coverageScene.lock();
+    if (!scene || !mesh || !mesh->isValid()) {
+        return;
+    }
+
+    // Rate-limit rebuilds independently of the mesh update cadence, and
+    // skip entirely when nothing was added — between rebuilds the skin is
+    // a static GPU buffer and costs only its draw call.
+    double now = VROTimeCurrentMillis();
+    if (_coverageNode && now - _lastCoverageBuildMs < _config.coverageUpdateIntervalMs) {
+        return;
+    }
+    int triangles = (int)(mesh->getIndices().size() / 3);
+    if (_coverageNode && triangles == _lastCoverageTriangles) {
+        return;
+    }
+
+    std::shared_ptr<VROARDepthMesh> visual = mesh;
+    if (_config.coverageMaxTriangles > 0 && triangles > _config.coverageMaxTriangles) {
+        visual = decimateMesh(mesh, _config.coverageMaxTriangles);
+        if (!visual || !visual->isValid()) {
+            return;
+        }
+    }
+
+    std::shared_ptr<VROGeometry> geometry = buildCoverageGeometry(visual);
+    if (!geometry) {
+        return;
+    }
+
+    // ONE material for the node's lifetime: its shader modifier's uniform
+    // binders read _config live each frame, so styling never needs this
+    // rebuilt — only geometry changes do.
+    if (!_coverageMaterial) {
+        _coverageMaterial = createCoverageMaterial();
+    }
+    geometry->setMaterials({ _coverageMaterial });
+
+    if (!_coverageNode) {
+        _coverageNode = std::make_shared<VRONode>();
+        scene->getRootNode()->addChildNode(_coverageNode);
+    }
+    _coverageNode->setGeometry(geometry);
+
+    _lastCoverageBuildMs = now;
+    _lastCoverageTriangles = triangles;
+}
+
+std::shared_ptr<VROGeometry> VROARWorldMesh::buildCoverageGeometry(std::shared_ptr<VROARDepthMesh> mesh) {
+    const std::vector<VROVector3f>& vertices = mesh->getVertices();
+    const std::vector<int>&         indices  = mesh->getIndices();
+    if (vertices.empty() || indices.empty()) {
+        return nullptr;
+    }
+    size_t numVertices = vertices.size();
+
+    // Smooth per-vertex normals (area-weighted face-normal accumulation) —
+    // these carry the hemisphere shading that gives the skin its relief.
+    std::vector<VROVector3f> normals(numVertices, VROVector3f(0, 0, 0));
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+        int i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+        if (i0 < 0 || i1 < 0 || i2 < 0 ||
+            i0 >= (int)numVertices || i1 >= (int)numVertices || i2 >= (int)numVertices) {
+            continue;
+        }
+        VROVector3f n = (vertices[i1] - vertices[i0]).cross(vertices[i2] - vertices[i0]);
+        normals[i0] += n;
+        normals[i1] += n;
+        normals[i2] += n;
+    }
+
+    // Per-vertex birth time (texcoord U): the first moment this vertex's
+    // 3D neighbourhood appeared in any build. The shader glows fresh area
+    // and lets it settle — the Polycam "reveal" at the growth edge.
+    float nowSec = (float)((VROTimeCurrentMillis() - _coverageStartMs) / 1000.0);
+    float cell = std::max(_config.coverageBirthCellSize, 0.02f);
+
+    std::vector<VROShapeVertexLayout> layout(numVertices);
+    for (size_t i = 0; i < numVertices; ++i) {
+        const VROVector3f &v = vertices[i];
+        VROVector3f n = normals[i].magnitude() > 1e-8f ? normals[i].normalize()
+                                                       : VROVector3f(0, 1, 0);
+        uint64_t key = coverageCellKey(v, cell);
+        auto found = _cellBirthSec.find(key);
+        float birth;
+        if (found == _cellBirthSec.end()) {
+            _cellBirthSec.emplace(key, nowSec);
+            birth = nowSec;
+        } else {
+            birth = found->second;
+        }
+        layout[i].x = v.x;
+        layout[i].y = v.y;
+        layout[i].z = v.z;
+        layout[i].u = birth;
+        layout[i].v = 0.f;
+        layout[i].nx = n.x;
+        layout[i].ny = n.y;
+        layout[i].nz = n.z;
+        layout[i].tx = 1.f;
+        layout[i].ty = 0.f;
+        layout[i].tz = 0.f;
+        layout[i].tw = 1.f;
+    }
+
+    std::shared_ptr<VROData> vertexData = std::make_shared<VROData>(
+        (void *)layout.data(), (int)(sizeof(VROShapeVertexLayout) * numVertices));
+    std::vector<std::shared_ptr<VROGeometrySource>> sources =
+        VROShapeUtilBuildGeometrySources(vertexData, numVertices);
+
+    std::shared_ptr<VROData> indexData = std::make_shared<VROData>(
+        (void *)indices.data(), (int)(sizeof(int) * indices.size()));
+    std::shared_ptr<VROGeometryElement> element = std::make_shared<VROGeometryElement>(
+        indexData, VROGeometryPrimitiveType::Triangle,
+        (int)(indices.size() / 3), (int)sizeof(int));
+
+    return std::make_shared<VROGeometry>(
+        sources, std::vector<std::shared_ptr<VROGeometryElement>>{element});
+}
+
+std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
+    std::shared_ptr<VROMaterial> material = std::make_shared<VROMaterial>();
+    material->setLightingModel(VROLightingModel::Constant);
+    material->getDiffuse().setColor({ 1, 1, 1, 1 });  // replaced by the modifier
+    material->setWritesToDepthBuffer(false);
+    material->setReadsFromDepthBuffer(true);
+    material->setCullMode(VROCullMode::None);
+
+    /*
+     The scan skin, computed per-fragment. Every parameter is a uniform
+     bound to the LIVE config each frame (see binders below) — restyling
+     from JS touches nothing but numbers. Per-vertex inputs: smooth normal
+     (relief shading), texcoord U = birth seconds (reveal glow).
+     */
+    std::vector<std::string> modifierCode = {
+        "uniform highp float cov_time;",
+        "uniform highp vec3  cov_base_color;",
+        "uniform highp float cov_opacity;",
+        "uniform highp float cov_shading;",
+        "uniform highp vec3  cov_reveal_color;",
+        "uniform highp float cov_reveal_intensity;",
+        "uniform highp float cov_reveal_duration;",
+        "uniform highp float cov_shimmer_intensity;",
+        "uniform highp float cov_shimmer_speed;",
+        "uniform highp float cov_shimmer_scale;",
+
+        // Hemisphere relief: up-facing bright, sides mid, down-facing dim.
+        "highp float cov_up = clamp(_surface.normal.y * 0.5 + 0.5, 0.0, 1.0);",
+        "highp float cov_shade = mix(1.0, 0.45 + 0.55 * cov_up, cov_shading);",
+        "highp vec3 cov_col = cov_base_color * cov_shade;",
+
+        // Reveal: freshly captured area glows and settles (exp decay).
+        "highp float cov_age = max(cov_time - _surface.diffuse_texcoord.x, 0.0);",
+        "highp float cov_reveal = cov_reveal_intensity * exp(-cov_age / max(cov_reveal_duration, 0.01));",
+        "cov_col = mix(cov_col, cov_reveal_color, clamp(cov_reveal, 0.0, 0.9));",
+
+        // Subtle travelling sheen across the skin.
+        "highp float cov_wave = sin(dot(_surface.position.xz, vec2(cov_shimmer_scale, cov_shimmer_scale * 0.83)) + cov_time * cov_shimmer_speed);",
+        "cov_col += cov_base_color * (cov_shimmer_intensity * (0.5 + 0.5 * cov_wave));",
+
+        // Fresh area also reads slightly more solid, then relaxes.
+        "highp float cov_alpha = clamp(cov_opacity * (1.0 + 0.5 * clamp(cov_reveal, 0.0, 1.0)), 0.0, 1.0);",
+        "_surface.diffuse_color = vec4(cov_col, cov_alpha);",
+    };
+    std::shared_ptr<VROShaderModifier> modifier = std::make_shared<VROShaderModifier>(
+        VROShaderEntryPoint::Surface, modifierCode);
+    modifier->setName("world_mesh_coverage");
+
+    std::weak_ptr<VROARWorldMesh> weakSelf = shared_from_this();
+    modifier->setUniformBinder("cov_time", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? (float)((VROTimeCurrentMillis() - s->_coverageStartMs) / 1000.0) : 0.f);
+        });
+    modifier->setUniformBinder("cov_base_color", VROShaderProperty::Vec3,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setVec3(s ? VROVector3f(s->_config.coverageColorR, s->_config.coverageColorG, s->_config.coverageColorB)
+                               : VROVector3f(0.42f, 0.78f, 1.0f));
+        });
+    modifier->setUniformBinder("cov_opacity", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageOpacity : 0.45f);
+        });
+    modifier->setUniformBinder("cov_shading", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageShadingStrength : 0.7f);
+        });
+    modifier->setUniformBinder("cov_reveal_color", VROShaderProperty::Vec3,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setVec3(s ? VROVector3f(s->_config.coverageRevealColorR, s->_config.coverageRevealColorG, s->_config.coverageRevealColorB)
+                               : VROVector3f(0.85f, 1.0f, 1.0f));
+        });
+    modifier->setUniformBinder("cov_reveal_intensity", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageRevealIntensity : 0.f);
+        });
+    modifier->setUniformBinder("cov_reveal_duration", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageRevealDurationSec : 1.6f);
+        });
+    modifier->setUniformBinder("cov_shimmer_intensity", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageShimmerIntensity : 0.f);
+        });
+    modifier->setUniformBinder("cov_shimmer_speed", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageShimmerSpeed : 1.6f);
+        });
+    modifier->setUniformBinder("cov_shimmer_scale", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageShimmerScale : 2.2f);
+        });
+
+    material->addShaderModifier(modifier);
+    return material;
 }
