@@ -76,6 +76,11 @@ VROARWorldMesh::~VROARWorldMesh() {
 }
 
 void VROARWorldMesh::setConfig(const VROWorldMeshConfig& config) {
+    // Flat vs smooth shading changes the coverage geometry LAYOUT
+    // (de-indexed vs indexed) — force a rebuild on the next update.
+    if (config.coverageFlatShading != _config.coverageFlatShading) {
+        _lastCoverageTriangles = -1;
+    }
     _config = config;
 
     // Update physics properties on existing rigid body
@@ -821,65 +826,120 @@ std::shared_ptr<VROGeometry> VROARWorldMesh::buildCoverageGeometry(std::shared_p
     }
     size_t numVertices = vertices.size();
 
-    // Smooth per-vertex normals (area-weighted face-normal accumulation) —
-    // these carry the hemisphere shading that gives the skin its relief.
-    std::vector<VROVector3f> normals(numVertices, VROVector3f(0, 0, 0));
+    // Open-boundary edges — used by exactly ONE triangle — are the scan's
+    // GROWTH FRONTIER. Marked per-vertex (texcoord V) so the shader can
+    // glow precisely where the mesh is still growing, Polycam's strongest
+    // "scan here next" cue.
+    std::unordered_map<uint64_t, int> edgeUse;
+    edgeUse.reserve(indices.size());
+    auto edgeKey = [](int a, int b) -> uint64_t {
+        uint32_t lo = (uint32_t)std::min(a, b);
+        uint32_t hi = (uint32_t)std::max(a, b);
+        return ((uint64_t)hi << 32) | lo;
+    };
     for (size_t i = 0; i + 2 < indices.size(); i += 3) {
-        int i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
-        if (i0 < 0 || i1 < 0 || i2 < 0 ||
-            i0 >= (int)numVertices || i1 >= (int)numVertices || i2 >= (int)numVertices) {
-            continue;
+        edgeUse[edgeKey(indices[i],     indices[i + 1])]++;
+        edgeUse[edgeKey(indices[i + 1], indices[i + 2])]++;
+        edgeUse[edgeKey(indices[i + 2], indices[i])]++;
+    }
+    std::vector<uint8_t> onBoundary(numVertices, 0);
+    for (const auto& kv : edgeUse) {
+        if (kv.second == 1) {
+            uint32_t a = (uint32_t)(kv.first & 0xFFFFFFFFu);
+            uint32_t b = (uint32_t)(kv.first >> 32);
+            if (a < numVertices) onBoundary[a] = 1;
+            if (b < numVertices) onBoundary[b] = 1;
         }
-        VROVector3f n = (vertices[i1] - vertices[i0]).cross(vertices[i2] - vertices[i0]);
-        normals[i0] += n;
-        normals[i1] += n;
-        normals[i2] += n;
     }
 
     // Per-vertex birth time (texcoord U): the first moment this vertex's
     // 3D neighbourhood appeared in any build. The shader glows fresh area
-    // and lets it settle — the Polycam "reveal" at the growth edge.
+    // and lets it settle — the "reveal".
     float nowSec = (float)((VROTimeCurrentMillis() - _coverageStartMs) / 1000.0);
     float cell = std::max(_config.coverageBirthCellSize, 0.02f);
-
-    std::vector<VROShapeVertexLayout> layout(numVertices);
-    for (size_t i = 0; i < numVertices; ++i) {
-        const VROVector3f &v = vertices[i];
-        VROVector3f n = normals[i].magnitude() > 1e-8f ? normals[i].normalize()
-                                                       : VROVector3f(0, 1, 0);
+    auto birthFor = [&](const VROVector3f& v) -> float {
         uint64_t key = coverageCellKey(v, cell);
         auto found = _cellBirthSec.find(key);
-        float birth;
-        if (found == _cellBirthSec.end()) {
-            _cellBirthSec.emplace(key, nowSec);
-            birth = nowSec;
-        } else {
-            birth = found->second;
+        if (found != _cellBirthSec.end()) {
+            return found->second;
         }
-        layout[i].x = v.x;
-        layout[i].y = v.y;
-        layout[i].z = v.z;
-        layout[i].u = birth;
-        layout[i].v = 0.f;
-        layout[i].nx = n.x;
-        layout[i].ny = n.y;
-        layout[i].nz = n.z;
-        layout[i].tx = 1.f;
-        layout[i].ty = 0.f;
-        layout[i].tz = 0.f;
-        layout[i].tw = 1.f;
+        _cellBirthSec.emplace(key, nowSec);
+        return nowSec;
+    };
+    auto fillVertex = [](VROShapeVertexLayout& out, const VROVector3f& v,
+                         const VROVector3f& n, float birth, float boundary) {
+        out.x = v.x;  out.y = v.y;  out.z = v.z;
+        out.u = birth;
+        out.v = boundary;
+        out.nx = n.x; out.ny = n.y; out.nz = n.z;
+        out.tx = 1.f; out.ty = 0.f; out.tz = 0.f; out.tw = 1.f;
+    };
+
+    std::vector<VROShapeVertexLayout> layout;
+    std::vector<int> outIndices;
+
+    if (_config.coverageFlatShading) {
+        // De-indexed: three unique vertices per triangle carrying the FACE
+        // normal — the faceted mosaic a reconstruction overlay is
+        // recognized by, and the discontinuity the shader's edge pass
+        // detects. Triples vertex count; the coverageMaxTriangles cap in
+        // updateCoverageVisual bounds the total.
+        layout.reserve(indices.size());
+        outIndices.reserve(indices.size());
+        for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+            int i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+            if (i0 < 0 || i1 < 0 || i2 < 0 ||
+                i0 >= (int)numVertices || i1 >= (int)numVertices || i2 >= (int)numVertices) {
+                continue;
+            }
+            VROVector3f fn = (vertices[i1] - vertices[i0]).cross(vertices[i2] - vertices[i0]);
+            fn = fn.magnitude() > 1e-10f ? fn.normalize() : VROVector3f(0, 1, 0);
+            for (int c : { i0, i1, i2 }) {
+                VROShapeVertexLayout out;
+                fillVertex(out, vertices[c], fn, birthFor(vertices[c]),
+                           onBoundary[c] ? 1.f : 0.f);
+                outIndices.push_back((int)layout.size());
+                layout.push_back(out);
+            }
+        }
+    } else {
+        // Indexed with smooth normals — the v1 film look, kept selectable.
+        std::vector<VROVector3f> normals(numVertices, VROVector3f(0, 0, 0));
+        for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+            int i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+            if (i0 < 0 || i1 < 0 || i2 < 0 ||
+                i0 >= (int)numVertices || i1 >= (int)numVertices || i2 >= (int)numVertices) {
+                continue;
+            }
+            VROVector3f n = (vertices[i1] - vertices[i0]).cross(vertices[i2] - vertices[i0]);
+            normals[i0] += n;
+            normals[i1] += n;
+            normals[i2] += n;
+        }
+        layout.resize(numVertices);
+        for (size_t i = 0; i < numVertices; ++i) {
+            VROVector3f n = normals[i].magnitude() > 1e-8f ? normals[i].normalize()
+                                                           : VROVector3f(0, 1, 0);
+            fillVertex(layout[i], vertices[i], n, birthFor(vertices[i]),
+                       onBoundary[i] ? 1.f : 0.f);
+        }
+        outIndices = indices;
+    }
+
+    if (layout.empty() || outIndices.empty()) {
+        return nullptr;
     }
 
     std::shared_ptr<VROData> vertexData = std::make_shared<VROData>(
-        (void *)layout.data(), (int)(sizeof(VROShapeVertexLayout) * numVertices));
+        (void *)layout.data(), (int)(sizeof(VROShapeVertexLayout) * layout.size()));
     std::vector<std::shared_ptr<VROGeometrySource>> sources =
-        VROShapeUtilBuildGeometrySources(vertexData, numVertices);
+        VROShapeUtilBuildGeometrySources(vertexData, layout.size());
 
     std::shared_ptr<VROData> indexData = std::make_shared<VROData>(
-        (void *)indices.data(), (int)(sizeof(int) * indices.size()));
+        (void *)outIndices.data(), (int)(sizeof(int) * outIndices.size()));
     std::shared_ptr<VROGeometryElement> element = std::make_shared<VROGeometryElement>(
         indexData, VROGeometryPrimitiveType::Triangle,
-        (int)(indices.size() / 3), (int)sizeof(int));
+        (int)(outIndices.size() / 3), (int)sizeof(int));
 
     return std::make_shared<VROGeometry>(
         sources, std::vector<std::shared_ptr<VROGeometryElement>>{element});
@@ -910,11 +970,23 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         "uniform highp float cov_shimmer_intensity;",
         "uniform highp float cov_shimmer_speed;",
         "uniform highp float cov_shimmer_scale;",
+        "uniform highp float cov_facet_jitter;",
+        "uniform highp float cov_edge_intensity;",
+        "uniform highp vec3  cov_edge_color;",
+        "uniform highp float cov_boundary_intensity;",
+        "uniform highp vec3  cov_boundary_color;",
+        "uniform highp float cov_boundary_pulse;",
 
         // Hemisphere relief: up-facing bright, sides mid, down-facing dim.
+        // With flat (per-face) normals this shades the faceted mosaic.
         "highp float cov_up = clamp(_surface.normal.y * 0.5 + 0.5, 0.0, 1.0);",
         "highp float cov_shade = mix(1.0, 0.45 + 0.55 * cov_up, cov_shading);",
         "highp vec3 cov_col = cov_base_color * cov_shade;",
+
+        // Per-face brightness jitter (hash of the flat normal) — the subtle
+        // tile-to-tile variation of a real reconstruction overlay.
+        "highp float cov_h = fract(sin(dot(_surface.normal, vec3(12.9898, 78.233, 37.719))) * 43758.5453);",
+        "cov_col *= 1.0 + cov_facet_jitter * (cov_h * 2.0 - 1.0);",
 
         // Reveal: freshly captured area glows and settles (exp decay).
         "highp float cov_age = max(cov_time - _surface.diffuse_texcoord.x, 0.0);",
@@ -925,8 +997,23 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         "highp float cov_wave = sin(dot(_surface.position.xz, vec2(cov_shimmer_scale, cov_shimmer_scale * 0.83)) + cov_time * cov_shimmer_speed);",
         "cov_col += cov_base_color * (cov_shimmer_intensity * (0.5 + 0.5 * cov_wave));",
 
-        // Fresh area also reads slightly more solid, then relaxes.
-        "highp float cov_alpha = clamp(cov_opacity * (1.0 + 0.5 * clamp(cov_reveal, 0.0, 1.0)), 0.0, 1.0);",
+        // Hairline triangle edges: flat normals are constant inside a face
+        // and jump across edges — the screen-space derivative spikes
+        // exactly there. (Smooth-shading mode has no jumps: no lines.)
+        "highp vec3 cov_nfw = fwidth(_surface.normal);",
+        "highp float cov_edge = clamp((cov_nfw.x + cov_nfw.y + cov_nfw.z) * 4.0, 0.0, 1.0) * cov_edge_intensity;",
+        "cov_col = mix(cov_col, cov_edge_color, cov_edge);",
+
+        // Growth frontier: texcoord V is 1 at open-boundary vertices and
+        // interpolates to 0 into the mesh — a breathing rim right where
+        // the scan is still growing.
+        "highp float cov_bfield = clamp(_surface.diffuse_texcoord.y, 0.0, 1.0);",
+        "highp float cov_pulse = 0.75 + 0.25 * sin(cov_time * cov_boundary_pulse);",
+        "highp float cov_rim = cov_boundary_intensity * cov_bfield * cov_bfield * cov_pulse;",
+        "cov_col = mix(cov_col, cov_boundary_color, clamp(cov_rim, 0.0, 0.95));",
+
+        // Fresh area, edges and the frontier all read more solid.
+        "highp float cov_alpha = clamp(cov_opacity * (1.0 + 0.5 * clamp(cov_reveal, 0.0, 1.0) + 0.9 * clamp(cov_rim, 0.0, 1.0)) + 0.3 * cov_edge, 0.0, 1.0);",
         "_surface.diffuse_color = vec4(cov_col, cov_alpha);",
     };
     std::shared_ptr<VROShaderModifier> modifier = std::make_shared<VROShaderModifier>(
@@ -985,6 +1072,38 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
             std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
             uniform->setFloat(s ? s->_config.coverageShimmerScale : 2.2f);
+        });
+    modifier->setUniformBinder("cov_facet_jitter", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageFacetJitter : 0.f);
+        });
+    modifier->setUniformBinder("cov_edge_intensity", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageEdgeIntensity : 0.f);
+        });
+    modifier->setUniformBinder("cov_edge_color", VROShaderProperty::Vec3,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setVec3(s ? VROVector3f(s->_config.coverageEdgeColorR, s->_config.coverageEdgeColorG, s->_config.coverageEdgeColorB)
+                               : VROVector3f(1, 1, 1));
+        });
+    modifier->setUniformBinder("cov_boundary_intensity", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageBoundaryIntensity : 0.f);
+        });
+    modifier->setUniformBinder("cov_boundary_color", VROShaderProperty::Vec3,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setVec3(s ? VROVector3f(s->_config.coverageBoundaryColorR, s->_config.coverageBoundaryColorG, s->_config.coverageBoundaryColorB)
+                               : VROVector3f(0.75f, 0.95f, 1.0f));
+        });
+    modifier->setUniformBinder("cov_boundary_pulse", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageBoundaryPulseSpeed : 2.6f);
         });
 
     material->addShaderModifier(modifier);
