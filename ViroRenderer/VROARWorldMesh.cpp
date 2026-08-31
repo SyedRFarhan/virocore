@@ -86,13 +86,36 @@ void VROARWorldMesh::setConfig(const VROWorldMeshConfig& config) {
             kv.second.digest = 0;
         }
     }
+    bool visibilityChanged = config.coverageVisible != _config.coverageVisible;
     _config = config;
+    if (visibilityChanged) {
+        applyCoverageVisibility();
+    }
 
     // Update physics properties on existing rigid body
     if (_rigidBody) {
         _rigidBody->setFriction(_config.friction);
         _rigidBody->setRestitution(_config.restitution);
     }
+}
+
+void VROARWorldMesh::applyCoverageVisibility() {
+    // Visibility is orthogonal to enable/freeze: anchors keep flowing, the
+    // snapshot keeps answering — only the skin (chunks + tint + frozen
+    // display, all children of _coverageNode) leaves the screen. Rebuilds
+    // pause too (see updateCoverageVisualChunks), which is most of the
+    // point: scan bursts are thermally heavy already.
+    bool hidden = !_config.coverageVisible;
+    if (_coverageNode) {
+        _coverageNode->setHidden(hidden);
+    }
+    if (!hidden) {
+        // Catch up promptly: the next update tick rebuilds whatever
+        // changed while the skin was off (digest comparison finds it).
+        _lastCoverageBuildMs = 0;
+    }
+    pinfo("VROARWorldMesh: coverage skin %s (capture continues)",
+          hidden ? "hidden" : "visible");
 }
 
 void VROARWorldMesh::setEnabled(bool enabled) {
@@ -906,6 +929,9 @@ void VROARWorldMesh::updateCoverageVisualChunks(const std::vector<VROARFrame::VR
     std::shared_ptr<VROScene> scene = _coverageScene.lock();
     if (!scene) {
         return;
+    }
+    if (!_config.coverageVisible) {
+        return;  // capture continues; only the skin (and its rebuild cost) pauses
     }
     double now = VROTimeCurrentMillis();
     if (!_coverageChunks.empty() && now - _lastCoverageBuildMs < _config.coverageUpdateIntervalMs) {
