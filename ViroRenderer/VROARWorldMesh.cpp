@@ -1134,10 +1134,22 @@ std::shared_ptr<VROGeometry> VROARWorldMesh::buildCoverageGeometry(std::shared_p
             }
             VROVector3f fn = (vertices[i1] - vertices[i0]).cross(vertices[i2] - vertices[i0]);
             fn = fn.magnitude() > 1e-10f ? fn.normalize() : VROVector3f(0, 1, 0);
+            int corner = 0;
             for (int c : { i0, i1, i2 }) {
                 VROShapeVertexLayout out;
                 fillVertex(out, vertices[c], fn, birthFor(vertices[c]),
                            onBoundary[c] ? 1.f : 0.f);
+                // Barycentric corner in the (otherwise unused) tangent:
+                // the vertex stage normalizes tangents, but unit corner
+                // vectors are fixed points of normalize, so v_tbn[0]
+                // interpolates to the exact barycentric field — the
+                // wireframe reads it directly, independent of normals
+                // and of the GPU's derivative behavior (field evidence:
+                // every normal-derived stage rendered dead on-device).
+                out.tx = corner == 0 ? 1.f : 0.f;
+                out.ty = corner == 1 ? 1.f : 0.f;
+                out.tz = corner == 2 ? 1.f : 0.f;
+                corner++;
                 outIndices.push_back((int)layout.size());
                 layout.push_back(out);
             }
@@ -1239,17 +1251,20 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         "highp float cov_wave = sin(dot(_surface.position.xz, vec2(cov_shimmer_scale, cov_shimmer_scale * 0.83)) + cov_time * cov_shimmer_speed);",
         "cov_col += cov_base_color * (cov_shimmer_intensity * (0.5 + 0.5 * cov_wave));",
 
-        // Hairline triangle edges: flat normals are constant inside a face
-        // and jump across edges — the screen-space derivative spikes
-        // exactly there. (Smooth-shading mode has no jumps: no lines.)
-        "highp vec3 cov_nfw = fwidth(_surface.normal);",
-        "highp float cov_edge = clamp((cov_nfw.x + cov_nfw.y + cov_nfw.z) * 4.0, 0.0, 1.0) * cov_edge_intensity;",
-        // Dash mask: a world-space stripe field breaks the hairlines into
-        // Polycam's dotted wireframe. The (1, 1.31, 1.73) mix keeps the
-        // stripes from vanishing on any one axis-aligned edge direction.
-        "highp float cov_dash_wave = fract(dot(_surface.position.xyz, vec3(1.0, 1.31, 1.73)) * max(cov_edge_dash, 0.001));",
-        "cov_edge *= mix(1.0, step(0.42, cov_dash_wave), step(0.001, cov_edge_dash));",
-        "cov_col = mix(cov_col, cov_edge_color, cov_edge);",
+        // Barycentric wireframe (flat-shading mode): corner coordinates
+        // ride the tangent attribute, so v_tbn[0] interpolates to the
+        // barycentric field. A fragment near any triangle edge has a
+        // small minimum component. Width blends a screen-space term with
+        // a bary-space floor so lines survive GPUs with weak derivatives.
+        "highp vec3 cov_bary = clamp(v_tbn[0], 0.0, 1.0);",
+        "highp float cov_bmin = min(cov_bary.x, min(cov_bary.y, cov_bary.z));",
+        "highp float cov_bwidth = max(fwidth(cov_bmin) * 1.2, 0.02);",
+        "highp float cov_edge = (1.0 - smoothstep(0.0, cov_bwidth, cov_bmin)) * cov_edge_intensity;",
+        // Dash along the edge: the largest barycentric runs corner-to-
+        // corner along each edge, giving a natural dash parameter.
+        "highp float cov_dash_t = max(cov_bary.x, max(cov_bary.y, cov_bary.z));",
+        "cov_edge *= mix(1.0, step(0.35, fract(cov_dash_t * max(cov_edge_dash, 0.001))), step(0.001, cov_edge_dash));",
+        "cov_col = mix(cov_col, cov_edge_color, clamp(cov_edge, 0.0, 1.0));",
 
         // Growth frontier: texcoord V is 1 at open-boundary vertices and
         // interpolates to 0 into the mesh. Shape by cov_boundary_fill:
