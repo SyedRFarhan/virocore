@@ -647,6 +647,42 @@ bool VROARSessioniOS::setAnchorDetection(std::set<VROAnchorDetection> types) {
   return true;
 }
 
+void VROARSessioniOS::onWorldMeshEnabled(bool enabled) {
+  if (![_sessionConfiguration isKindOfClass:[ARWorldTrackingConfiguration class]]) {
+    return;
+  }
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 130400
+  if (@available(iOS 13.4, *)) {
+    ARWorldTrackingConfiguration *worldConfig =
+        (ARWorldTrackingConfiguration *)_sessionConfiguration;
+    if (enabled) {
+      if ([ARWorldTrackingConfiguration
+              supportsSceneReconstruction:ARSceneReconstructionMeshWithClassification]) {
+        worldConfig.sceneReconstruction = ARSceneReconstructionMeshWithClassification;
+      } else if ([ARWorldTrackingConfiguration
+                     supportsSceneReconstruction:ARSceneReconstructionMesh]) {
+        worldConfig.sceneReconstruction = ARSceneReconstructionMesh;
+      } else {
+        return;  // non-LiDAR: nothing to toggle
+      }
+      pinfo("VROARSession: scene reconstruction ON (runtime toggle)");
+    } else {
+      if (worldConfig.sceneReconstruction == ARSceneReconstructionNone) {
+        return;
+      }
+      // ARKit deletes all mesh anchors on this transition — callers snapshot
+      // first and may freeze the coverage display (coverageFreezeOnDisable).
+      worldConfig.sceneReconstruction = ARSceneReconstructionNone;
+      pinfo("VROARSession: scene reconstruction OFF (runtime toggle) — mesh anchors will be removed");
+    }
+    // Reconfiguring without a reset preserves tracking and the world map.
+    if (!_sessionPaused) {
+      [_session runWithConfiguration:_sessionConfiguration];
+    }
+  }
+#endif
+}
+
 void VROARSessioniOS::setCloudAnchorProvider(VROCloudAnchorProvider provider) {
   _cloudAnchorProvider = provider;
 

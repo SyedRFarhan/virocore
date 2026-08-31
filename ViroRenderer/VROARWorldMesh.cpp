@@ -43,6 +43,7 @@
 #include "VROShaderModifier.h"
 #include "VROUniform.h"
 #include "VROTime.h"
+#include "VROSphere.h"
 #include <btBulletDynamicsCommon.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -108,8 +109,18 @@ void VROARWorldMesh::setEnabled(bool enabled) {
     } else {
         // Remove from physics world when disabled
         removeFromPhysicsWorld();
-        // The coverage skin belongs to the enabled feature too.
-        teardownCoverage();
+        // The coverage skin belongs to the enabled feature too — unless the
+        // config asks to keep the last chunks as a FROZEN display (pairs
+        // with turning ARKit scene reconstruction off to save power: the
+        // anchors die natively, but our nodes are ours to keep).
+        if (_config.coverageFreezeOnDisable && !_coverageChunks.empty()) {
+            for (const auto& kv : _coverageChunks) {
+                _frozenChunkIds.insert(kv.first);
+            }
+            pinfo("VROARWorldMesh: coverage frozen (%zu chunk(s) kept)", _coverageChunks.size());
+        } else {
+            teardownCoverage();
+        }
     }
 
     pinfo("VROARWorldMesh: %s", _enabled ? "enabled" : "disabled");
@@ -790,6 +801,12 @@ void VROARWorldMesh::teardownCoverage() {
     }
     _coverageChunks.clear();
     _coverageEdgeUse.clear();
+    _frozenChunkIds.clear();
+    if (_coverageTintNode) {
+        _coverageTintNode->removeFromParentNode();
+        _coverageTintNode.reset();
+        _coverageTintMaterial.reset();
+    }
     if (_coverageNode) {
         _coverageNode->removeFromParentNode();
         _coverageNode.reset();
@@ -830,6 +847,61 @@ static std::vector<uint64_t> coverageChunkEdgeUses(const std::shared_ptr<VROARDe
     return uses;
 }
 
+void VROARWorldMesh::ensureCoverageTint() {
+    if (_config.coverageUnscannedOpacity <= 0.001f) {
+        if (_coverageTintNode) {
+            _coverageTintNode->removeFromParentNode();
+            _coverageTintNode.reset();
+            _coverageTintMaterial.reset();
+        }
+        return;
+    }
+    if (_coverageTintNode) {
+        return;  // color/opacity are live uniform binders — nothing to rebuild
+    }
+    // Inside-out sphere around the session origin (room-scale walks stay
+    // well inside r=60). Rendered AFTER the chunks (renderingOrder) with
+    // depth testing on: scanned mesh occludes it, so the tint paints only
+    // unscanned directions. Requires the coverage material to WRITE depth.
+    std::shared_ptr<VROSphere> sphere = VROSphere::createSphere(60, 24, 24, false);
+    _coverageTintMaterial = std::make_shared<VROMaterial>();
+    _coverageTintMaterial->setLightingModel(VROLightingModel::Constant);
+    _coverageTintMaterial->setTransparency(1.0);
+    _coverageTintMaterial->setWritesToDepthBuffer(false);
+    _coverageTintMaterial->setReadsFromDepthBuffer(true);
+
+    std::vector<std::string> tintCode = {
+        "uniform highp vec3 cov_unscanned_color;",
+        "uniform highp float cov_unscanned_opacity;",
+        "_surface.diffuse_color = vec4(cov_unscanned_color, cov_unscanned_opacity);",
+    };
+    std::shared_ptr<VROShaderModifier> tintModifier = std::make_shared<VROShaderModifier>(
+        VROShaderEntryPoint::Surface, tintCode);
+    tintModifier->setName("world_mesh_unscanned_tint");
+    std::weak_ptr<VROARWorldMesh> weakSelf = shared_from_this();
+    tintModifier->setUniformBinder("cov_unscanned_color", VROShaderProperty::Vec3,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setVec3(s ? VROVector3f(s->_config.coverageUnscannedColorR,
+                                             s->_config.coverageUnscannedColorG,
+                                             s->_config.coverageUnscannedColorB)
+                               : VROVector3f(0, 0, 0));
+        });
+    tintModifier->setUniformBinder("cov_unscanned_opacity", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageUnscannedOpacity : 0.f);
+        });
+    _coverageTintMaterial->addShaderModifier(tintModifier);
+    sphere->setMaterials({ _coverageTintMaterial });
+
+    _coverageTintNode = std::make_shared<VRONode>();
+    _coverageTintNode->setGeometry(sphere);
+    _coverageTintNode->setRenderingOrder(1000);  // after every coverage chunk
+    _coverageNode->addChildNode(_coverageTintNode);
+    pinfo("VROARWorldMesh: unscanned tint enabled");
+}
+
 void VROARWorldMesh::updateCoverageVisualChunks(const std::vector<VROARFrame::VROARMeshChunk>& chunks) {
     std::shared_ptr<VROScene> scene = _coverageScene.lock();
     if (!scene) {
@@ -851,6 +923,9 @@ void VROARWorldMesh::updateCoverageVisualChunks(const std::vector<VROARFrame::VR
     if (!_coverageMaterial) {
         _coverageMaterial = createCoverageMaterial();
     }
+    // Chunk path only (LiDAR): the sparse plane-mesh fallback on non-LiDAR
+    // devices would leave the whole screen tinted.
+    ensureCoverageTint();
 
     // Edges whose global use count crossed the ==1 threshold: any UNCHANGED
     // chunk touching one has stale boundary flags and must redraw.
@@ -893,9 +968,11 @@ void VROARWorldMesh::updateCoverageVisualChunks(const std::vector<VROARFrame::VR
         rebuild.insert(chunk.id);
     }
 
-    // Anchors ARKit dropped (it merges chunks during refinement).
+    // Anchors ARKit dropped (it merges chunks during refinement). Frozen
+    // chunks (kept across a reconstruction off/on cycle) are exempt — their
+    // anchors are gone by definition, but the display is deliberate.
     for (auto it = _coverageChunks.begin(); it != _coverageChunks.end();) {
-        if (byId.count(it->first)) {
+        if (byId.count(it->first) || _frozenChunkIds.count(it->first)) {
             ++it;
             continue;
         }
@@ -926,7 +1003,21 @@ void VROARWorldMesh::updateCoverageVisualChunks(const std::vector<VROARFrame::VR
         auto srcIt = byId.find(id);
         auto ccIt = _coverageChunks.find(id);
         if (srcIt == byId.end() || ccIt == _coverageChunks.end()) continue;
-        const std::shared_ptr<VROARDepthMesh>& chunkMesh = srcIt->second->mesh;
+        std::shared_ptr<VROARDepthMesh> chunkMesh = srcIt->second->mesh;
+        // Enforce the global triangle budget per-anchor: long multi-room
+        // scans otherwise render every triangle at full resolution (the
+        // FAIR-thermal complaint). Deterministic stride decimation, so a
+        // neighbor-triggered rebuild produces identical geometry.
+        if (_config.coverageMaxTriangles > 0) {
+            int perAnchorBudget = std::max(4000,
+                _config.coverageMaxTriangles / (int)std::max<size_t>(1, chunks.size()));
+            if ((int)chunkMesh->getTriangleCount() > perAnchorBudget) {
+                std::shared_ptr<VROARDepthMesh> decimated = decimateMesh(chunkMesh, perAnchorBudget);
+                if (decimated && decimated->isValid()) {
+                    chunkMesh = decimated;
+                }
+            }
+        }
 
         // Per-vertex boundary flags against the CROSS-ANCHOR registry:
         // an edge is frontier only when no chunk anywhere closes it.
@@ -1201,7 +1292,10 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
     std::shared_ptr<VROMaterial> material = std::make_shared<VROMaterial>();
     material->setLightingModel(VROLightingModel::Constant);
     material->getDiffuse().setColor({ 1, 1, 1, 1 });  // replaced by the modifier
-    material->setWritesToDepthBuffer(false);
+    // Depth WRITE is load-bearing twice over: the unscanned-tint sphere
+    // depth-tests against the skin (tint only where nothing was scanned),
+    // and it stops the translucent film double-rendering through walls.
+    material->setWritesToDepthBuffer(true);
     material->setReadsFromDepthBuffer(true);
     material->setCullMode(VROCullMode::None);
 
@@ -1230,6 +1324,8 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         "uniform highp float cov_boundary_pulse;",
         "uniform highp float cov_boundary_fill;",
         "uniform highp float cov_edge_dash;",
+        "uniform highp float cov_edge_width;",
+        "uniform highp float cov_reveal_boost;",
 
         // Hemisphere relief: up-facing bright, sides mid, down-facing dim.
         // With flat (per-face) normals this shades the faceted mosaic.
@@ -1258,7 +1354,7 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         // a bary-space floor so lines survive GPUs with weak derivatives.
         "highp vec3 cov_bary = clamp(v_tbn[0], 0.0, 1.0);",
         "highp float cov_bmin = min(cov_bary.x, min(cov_bary.y, cov_bary.z));",
-        "highp float cov_bwidth = max(fwidth(cov_bmin) * 1.2, 0.02);",
+        "highp float cov_bwidth = max(fwidth(cov_bmin) * 1.2, cov_edge_width);",
         "highp float cov_edge = (1.0 - smoothstep(0.0, cov_bwidth, cov_bmin)) * cov_edge_intensity;",
         // Dash along the edge: the largest barycentric runs corner-to-
         // corner along each edge, giving a natural dash parameter.
@@ -1279,7 +1375,7 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         // Fresh area brightens the film; edges and the frontier carry
         // their OWN alpha so a near-transparent interior (wireframe looks)
         // still shows crisp lines and a solid frontier.
-        "highp float cov_alpha = clamp(cov_opacity * (1.0 + 0.5 * clamp(cov_reveal, 0.0, 1.0)) + 0.9 * clamp(cov_rim, 0.0, 1.0) + 0.35 * cov_edge, 0.0, 1.0);",
+        "highp float cov_alpha = clamp(cov_opacity * (1.0 + cov_reveal_boost * clamp(cov_reveal, 0.0, 1.0)) + 0.9 * clamp(cov_rim, 0.0, 1.0) + 0.35 * cov_edge, 0.0, 1.0);",
         "_surface.diffuse_color = vec4(cov_col, cov_alpha);",
     };
     std::shared_ptr<VROShaderModifier> modifier = std::make_shared<VROShaderModifier>(
@@ -1380,6 +1476,16 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
             std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
             uniform->setFloat(s ? s->_config.coverageEdgeDash : 0.f);
+        });
+    modifier->setUniformBinder("cov_edge_width", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageEdgeWidth : 0.02f);
+        });
+    modifier->setUniformBinder("cov_reveal_boost", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageRevealOpacityBoost : 0.5f);
         });
 
     material->addShaderModifier(modifier);
