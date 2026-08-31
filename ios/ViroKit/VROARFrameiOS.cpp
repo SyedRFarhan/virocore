@@ -1167,6 +1167,79 @@ std::shared_ptr<VROARDepthMesh> VROARFrameiOS::generateMeshAnchorMesh() {
     return nullptr;
 }
 
+std::vector<VROARFrame::VROARMeshChunk> VROARFrameiOS::generateMeshAnchorChunks() {
+    std::vector<VROARFrame::VROARMeshChunk> chunks;
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 130400
+    if (@available(iOS 13.4, *)) {
+        // FNV-1a over anything that changes when the anchor's geometry does:
+        // counts, the anchor transform, and a few sampled raw vertices —
+        // ARKit refines vertex positions in place without changing counts,
+        // and the samples catch that.
+        auto fnv = [](uint64_t h, const void *data, size_t len) -> uint64_t {
+            const uint8_t *bytes = (const uint8_t *)data;
+            for (size_t i = 0; i < len; i++) {
+                h ^= bytes[i];
+                h *= 0x100000001B3ull;
+            }
+            return h;
+        };
+
+        for (ARAnchor *anchor in _frame.anchors) {
+            if (![anchor isKindOfClass:[ARMeshAnchor class]]) {
+                continue;
+            }
+            ARMeshAnchor *meshAnchor = (ARMeshAnchor *)anchor;
+            ARMeshGeometry *geometry = meshAnchor.geometry;
+            if (!geometry) continue;
+
+            VROMatrix4f transform = VROConvert::toMatrix4f(meshAnchor.transform);
+            ARGeometrySource *vs = geometry.vertices;
+            ARGeometryElement *fe = geometry.faces;
+            const uint8_t *vbuf = (const uint8_t *)[vs.buffer contents] + vs.offset;
+            NSUInteger vertexCount = vs.count;
+            NSUInteger triCount = fe.count;
+            if (vertexCount == 0 || triCount == 0) continue;
+
+            uint64_t digest = 0xcbf29ce484222325ull;
+            uint64_t vc = (uint64_t)vertexCount, tc = (uint64_t)triCount;
+            digest = fnv(digest, &vc, sizeof(vc));
+            digest = fnv(digest, &tc, sizeof(tc));
+            simd_float4x4 rawTransform = meshAnchor.transform;
+            digest = fnv(digest, &rawTransform, sizeof(rawTransform));
+            NSUInteger samples[3] = { 0, vertexCount / 2, vertexCount - 1 };
+            for (NSUInteger s : samples) {
+                digest = fnv(digest, vbuf + s * vs.stride, sizeof(float) * 3);
+            }
+
+            std::vector<VROVector3f> vertices;
+            vertices.reserve(vertexCount);
+            for (NSUInteger i = 0; i < vertexCount; i++) {
+                const float *p = (const float *)(vbuf + i * vs.stride);
+                vertices.push_back(transform.multiply(VROVector3f(p[0], p[1], p[2])));
+            }
+
+            std::vector<int> indices;
+            indices.reserve(triCount * 3);
+            const uint8_t *fbuf = (const uint8_t *)[fe.buffer contents];
+            NSUInteger bpi = fe.bytesPerIndex;
+            for (NSUInteger i = 0; i < triCount * 3; i++) {
+                NSUInteger off = i * bpi;
+                indices.push_back((bpi == 4) ? (int)(*(const uint32_t *)(fbuf + off))
+                                             : (int)(*(const uint16_t *)(fbuf + off)));
+            }
+
+            VROARFrame::VROARMeshChunk chunk;
+            chunk.id = std::string([meshAnchor.identifier.UUIDString UTF8String]);
+            chunk.mesh = std::make_shared<VROARDepthMesh>(
+                std::move(vertices), std::move(indices), std::vector<float>(), "lidar");
+            chunk.digest = digest;
+            chunks.push_back(std::move(chunk));
+        }
+    }
+#endif
+    return chunks;
+}
+
 std::shared_ptr<VROARDepthMesh> VROARFrameiOS::generatePlaneMesh() {
     std::vector<VROVector3f> allVertices;
     std::vector<int> allIndices;

@@ -45,6 +45,7 @@
 #include "VROTime.h"
 #include <btBulletDynamicsCommon.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <cstring>
 #include <cstdint>
@@ -80,6 +81,9 @@ void VROARWorldMesh::setConfig(const VROWorldMeshConfig& config) {
     // (de-indexed vs indexed) — force a rebuild on the next update.
     if (config.coverageFlatShading != _config.coverageFlatShading) {
         _lastCoverageTriangles = -1;
+        for (auto& kv : _coverageChunks) {
+            kv.second.digest = 0;
+        }
     }
     _config = config;
 
@@ -105,11 +109,7 @@ void VROARWorldMesh::setEnabled(bool enabled) {
         // Remove from physics world when disabled
         removeFromPhysicsWorld();
         // The coverage skin belongs to the enabled feature too.
-        if (_coverageNode) {
-            _coverageNode->removeFromParentNode();
-            _coverageNode.reset();
-            _lastCoverageTriangles = -1;
-        }
+        teardownCoverage();
     }
 
     pinfo("VROARWorldMesh: %s", _enabled ? "enabled" : "disabled");
@@ -145,12 +145,33 @@ void VROARWorldMesh::updateFromFrame(const std::unique_ptr<VROARFrame>& frame) {
         _lastDepthTimeMs = getCurrentTimeMs();
         applyMeshToPhysics(mesh);
         notifySubscribers(mesh);
-        updateCoverageVisual(mesh);
+        dispatchCoverageUpdate(frame, mesh);
     } else if (isMeshStale()) {
         pinfo("VROARWorldMesh: no mesh source available, mesh is stale");
     }
 
     _lastUpdateTimeMs = getCurrentTimeMs();
+}
+
+void VROARWorldMesh::dispatchCoverageUpdate(const std::unique_ptr<VROARFrame>& frame,
+                                            std::shared_ptr<VROARDepthMesh> mergedMesh) {
+    if (!_config.coverageDrawEnabled) {
+        teardownCoverage();
+        return;
+    }
+    // Prefer the incremental per-anchor path (LiDAR): only changed anchors
+    // rebuild, so new area appears the moment ARKit delivers it. Depth and
+    // plane sources have no anchors and keep the whole-mesh fallback.
+    std::vector<VROARFrame::VROARMeshChunk> chunks = frame->generateMeshAnchorChunks();
+    if (!chunks.empty()) {
+        updateCoverageVisualChunks(chunks);
+    } else {
+        // Source switched chunks -> merged: chunk nodes would double-render.
+        if (!_coverageChunks.empty()) {
+            teardownCoverage();
+        }
+        updateCoverageVisual(mergedMesh);
+    }
 }
 
 void VROARWorldMesh::forceUpdate(const std::unique_ptr<VROARFrame>& frame) {
@@ -175,7 +196,7 @@ void VROARWorldMesh::forceUpdate(const std::unique_ptr<VROARFrame>& frame) {
         _lastUpdateTimeMs = getCurrentTimeMs();
         applyMeshToPhysics(mesh);
         notifySubscribers(mesh);
-        updateCoverageVisual(mesh);
+        dispatchCoverageUpdate(frame, mesh);
     }
 }
 
@@ -761,13 +782,196 @@ static uint64_t coverageCellKey(const VROVector3f &v, float cellSize) {
             (uint64_t)(z & 0x1FFFFF);
 }
 
+void VROARWorldMesh::teardownCoverage() {
+    for (auto& kv : _coverageChunks) {
+        if (kv.second.node) {
+            kv.second.node->removeFromParentNode();
+        }
+    }
+    _coverageChunks.clear();
+    _coverageEdgeUse.clear();
+    if (_coverageNode) {
+        _coverageNode->removeFromParentNode();
+        _coverageNode.reset();
+    }
+    _lastCoverageTriangles = -1;
+}
+
+// Order-independent key for an edge between two 5mm position cells —
+// coincident vertices across anchors land in the same cells, so a
+// chunk-border edge shared by two anchors keys identically from both.
+static uint64_t coverageEdgeUseKey(uint64_t cellA, uint64_t cellB) {
+    uint64_t lo = std::min(cellA, cellB);
+    uint64_t hi = std::max(cellA, cellB);
+    uint64_t h = lo * 0x9E3779B97F4A7C15ull;
+    h ^= hi + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    return h;
+}
+
+static const float kCoverageWeldCell = 0.005f;
+
+// One entry PER TRIANGLE-USE (an interior edge of one chunk appears twice)
+// so the cross-anchor registry counts uses, not unique edges.
+static std::vector<uint64_t> coverageChunkEdgeUses(const std::shared_ptr<VROARDepthMesh>& mesh) {
+    const std::vector<VROVector3f>& vertices = mesh->getVertices();
+    const std::vector<int>& indices = mesh->getIndices();
+    std::vector<uint64_t> cellOf(vertices.size());
+    for (size_t i = 0; i < vertices.size(); i++) {
+        cellOf[i] = coverageCellKey(vertices[i], kCoverageWeldCell);
+    }
+    std::vector<uint64_t> uses;
+    uses.reserve(indices.size());
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+        uint64_t a = cellOf[indices[i]], b = cellOf[indices[i + 1]], c = cellOf[indices[i + 2]];
+        if (a != b) uses.push_back(coverageEdgeUseKey(a, b));
+        if (b != c) uses.push_back(coverageEdgeUseKey(b, c));
+        if (c != a) uses.push_back(coverageEdgeUseKey(c, a));
+    }
+    return uses;
+}
+
+void VROARWorldMesh::updateCoverageVisualChunks(const std::vector<VROARFrame::VROARMeshChunk>& chunks) {
+    std::shared_ptr<VROScene> scene = _coverageScene.lock();
+    if (!scene) {
+        return;
+    }
+    double now = VROTimeCurrentMillis();
+    if (!_coverageChunks.empty() && now - _lastCoverageBuildMs < _config.coverageUpdateIntervalMs) {
+        return;
+    }
+    _lastCoverageBuildMs = now;
+
+    if (!_coverageNode) {
+        _coverageNode = std::make_shared<VRONode>();
+        scene->getRootNode()->addChildNode(_coverageNode);
+    }
+    // The merged-fallback path parks its geometry directly on _coverageNode;
+    // chunk children must not stack on top of it.
+    _coverageNode->setGeometry(nullptr);
+    if (!_coverageMaterial) {
+        _coverageMaterial = createCoverageMaterial();
+    }
+
+    // Edges whose global use count crossed the ==1 threshold: any UNCHANGED
+    // chunk touching one has stale boundary flags and must redraw.
+    std::unordered_set<uint64_t> thresholdEdges;
+    auto registerUses = [&](const std::vector<uint64_t>& uses) {
+        for (uint64_t k : uses) {
+            int count = ++_coverageEdgeUse[k];
+            if (count == 2) thresholdEdges.insert(k);
+        }
+    };
+    auto unregisterUses = [&](const std::vector<uint64_t>& uses) {
+        for (uint64_t k : uses) {
+            auto it = _coverageEdgeUse.find(k);
+            if (it == _coverageEdgeUse.end()) continue;
+            if (--it->second <= 0) {
+                _coverageEdgeUse.erase(it);
+            } else if (it->second == 1) {
+                thresholdEdges.insert(k);
+            }
+        }
+    };
+
+    std::unordered_map<std::string, const VROARFrame::VROARMeshChunk*> byId;
+    std::unordered_set<std::string> rebuild;
+    for (const auto& chunk : chunks) {
+        if (!chunk.mesh || !chunk.mesh->isValid()) continue;
+        byId[chunk.id] = &chunk;
+        auto it = _coverageChunks.find(chunk.id);
+        if (it != _coverageChunks.end() && it->second.digest == chunk.digest) {
+            continue;
+        }
+        if (it == _coverageChunks.end()) {
+            it = _coverageChunks.emplace(chunk.id, VROCoverageChunk()).first;
+        } else {
+            unregisterUses(it->second.edges);
+        }
+        it->second.edges = coverageChunkEdgeUses(chunk.mesh);
+        registerUses(it->second.edges);
+        it->second.digest = chunk.digest;
+        rebuild.insert(chunk.id);
+    }
+
+    // Anchors ARKit dropped (it merges chunks during refinement).
+    for (auto it = _coverageChunks.begin(); it != _coverageChunks.end();) {
+        if (byId.count(it->first)) {
+            ++it;
+            continue;
+        }
+        unregisterUses(it->second.edges);
+        if (it->second.node) {
+            it->second.node->removeFromParentNode();
+        }
+        it = _coverageChunks.erase(it);
+    }
+
+    // Neighbors whose open-boundary status flipped redraw too — this is
+    // what keeps a growing scan from leaving stale frontier on the chunk
+    // it just grew out of.
+    if (!thresholdEdges.empty()) {
+        for (const auto& kv : _coverageChunks) {
+            if (rebuild.count(kv.first)) continue;
+            for (uint64_t k : kv.second.edges) {
+                if (thresholdEdges.count(k)) {
+                    rebuild.insert(kv.first);
+                    break;
+                }
+            }
+        }
+    }
+
+    int built = 0;
+    for (const std::string& id : rebuild) {
+        auto srcIt = byId.find(id);
+        auto ccIt = _coverageChunks.find(id);
+        if (srcIt == byId.end() || ccIt == _coverageChunks.end()) continue;
+        const std::shared_ptr<VROARDepthMesh>& chunkMesh = srcIt->second->mesh;
+
+        // Per-vertex boundary flags against the CROSS-ANCHOR registry:
+        // an edge is frontier only when no chunk anywhere closes it.
+        const std::vector<VROVector3f>& vertices = chunkMesh->getVertices();
+        const std::vector<int>& indices = chunkMesh->getIndices();
+        std::vector<uint8_t> boundary(vertices.size(), 0);
+        std::vector<uint64_t> cellOf(vertices.size());
+        std::unordered_set<uint64_t> boundaryCells;
+        for (size_t i = 0; i < vertices.size(); i++) {
+            cellOf[i] = coverageCellKey(vertices[i], kCoverageWeldCell);
+        }
+        auto edgeOpen = [&](uint64_t a, uint64_t b) -> bool {
+            if (a == b) return false;
+        auto found = _coverageEdgeUse.find(coverageEdgeUseKey(a, b));
+            return found != _coverageEdgeUse.end() && found->second == 1;
+        };
+        for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+            uint64_t a = cellOf[indices[i]], b = cellOf[indices[i + 1]], c = cellOf[indices[i + 2]];
+            if (edgeOpen(a, b)) { boundaryCells.insert(a); boundaryCells.insert(b); }
+            if (edgeOpen(b, c)) { boundaryCells.insert(b); boundaryCells.insert(c); }
+            if (edgeOpen(c, a)) { boundaryCells.insert(c); boundaryCells.insert(a); }
+        }
+        for (size_t i = 0; i < vertices.size(); i++) {
+            if (boundaryCells.count(cellOf[i])) boundary[i] = 1;
+        }
+
+        std::shared_ptr<VROGeometry> geometry = buildCoverageGeometry(chunkMesh, &boundary);
+        if (!geometry) continue;
+        geometry->setMaterials({ _coverageMaterial });
+        if (!ccIt->second.node) {
+            ccIt->second.node = std::make_shared<VRONode>();
+            _coverageNode->addChildNode(ccIt->second.node);
+        }
+        ccIt->second.node->setGeometry(geometry);
+        built++;
+    }
+    if (built > 0) {
+        pinfo("VROARWorldMesh: coverage incremental update — %d/%zu chunk(s) rebuilt",
+              built, _coverageChunks.size());
+    }
+}
+
 void VROARWorldMesh::updateCoverageVisual(std::shared_ptr<VROARDepthMesh> mesh) {
     if (!_config.coverageDrawEnabled) {
-        if (_coverageNode) {
-            _coverageNode->removeFromParentNode();
-            _coverageNode.reset();
-            _lastCoverageTriangles = -1;
-        }
+        teardownCoverage();
         return;
     }
     std::shared_ptr<VROScene> scene = _coverageScene.lock();
@@ -818,7 +1022,8 @@ void VROARWorldMesh::updateCoverageVisual(std::shared_ptr<VROARDepthMesh> mesh) 
     _lastCoverageTriangles = triangles;
 }
 
-std::shared_ptr<VROGeometry> VROARWorldMesh::buildCoverageGeometry(std::shared_ptr<VROARDepthMesh> mesh) {
+std::shared_ptr<VROGeometry> VROARWorldMesh::buildCoverageGeometry(std::shared_ptr<VROARDepthMesh> mesh,
+                                                                   const std::vector<uint8_t>* boundaryOverride) {
     const std::vector<VROVector3f>& vertices = mesh->getVertices();
     const std::vector<int>&         indices  = mesh->getIndices();
     if (vertices.empty() || indices.empty()) {
@@ -826,6 +1031,12 @@ std::shared_ptr<VROGeometry> VROARWorldMesh::buildCoverageGeometry(std::shared_p
     }
     size_t numVertices = vertices.size();
 
+    std::vector<uint8_t> onBoundary;
+    if (boundaryOverride && boundaryOverride->size() == numVertices) {
+        // Incremental path: flags precomputed against the cross-anchor
+        // edge registry (a seam edge closed by ANOTHER chunk is interior).
+        onBoundary = *boundaryOverride;
+    } else {
     // Open-boundary edges — used by exactly ONE triangle — are the scan's
     // GROWTH FRONTIER. Marked per-vertex (texcoord V) so the shader can
     // glow precisely where the mesh is still growing, Polycam's strongest
@@ -865,7 +1076,7 @@ std::shared_ptr<VROGeometry> VROARWorldMesh::buildCoverageGeometry(std::shared_p
         if (b != c) edgeUse[edgeKey(b, c)]++;
         if (c != a) edgeUse[edgeKey(c, a)]++;
     }
-    std::vector<uint8_t> onBoundary(numVertices, 0);
+    onBoundary.assign(numVertices, 0);
     for (const auto& kv : edgeUse) {
         if (kv.second == 1) {
             uint32_t a = (uint32_t)(kv.first & 0xFFFFFFFFu);
@@ -879,6 +1090,7 @@ std::shared_ptr<VROGeometry> VROARWorldMesh::buildCoverageGeometry(std::shared_p
     for (size_t i = 0; i < numVertices; i++) {
         if (onBoundary[weldOf[i]]) onBoundary[i] = 1;
     }
+    }  // end local boundary detection (no boundaryOverride)
 
     // Per-vertex birth time (texcoord U): the first moment this vertex's
     // 3D neighbourhood appeared in any build. The shader glows fresh area
