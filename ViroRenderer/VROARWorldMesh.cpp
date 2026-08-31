@@ -1326,6 +1326,7 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         "uniform highp float cov_edge_dash;",
         "uniform highp float cov_edge_width;",
         "uniform highp float cov_reveal_boost;",
+        "uniform highp float cov_debug_normals;",
 
         // Hemisphere relief: up-facing bright, sides mid, down-facing dim.
         // With flat (per-face) normals this shades the faceted mosaic.
@@ -1376,6 +1377,14 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         // their OWN alpha so a near-transparent interior (wireframe looks)
         // still shows crisp lines and a solid frontier.
         "highp float cov_alpha = clamp(cov_opacity * (1.0 + cov_reveal_boost * clamp(cov_reveal, 0.0, 1.0)) + 0.9 * clamp(cov_rim, 0.0, 1.0) + 0.35 * cov_edge, 0.0, 1.0);",
+
+        // Diagnostic override (cov_debug_normals > 0.5): paint the raw
+        // fragment-stage normal. Mid-grey = zero normal reaching the
+        // fragment shader — the signature of the dead shading/jitter bug.
+        "highp float cov_dbgn = step(0.5, cov_debug_normals);",
+        "highp vec3 cov_ndir = _surface.normal * inversesqrt(max(dot(_surface.normal, _surface.normal), 1e-6));",
+        "cov_col = mix(cov_col, cov_ndir * 0.5 + 0.5, cov_dbgn);",
+        "cov_alpha = max(cov_alpha, cov_dbgn * 0.9);",
         "_surface.diffuse_color = vec4(cov_col, cov_alpha);",
     };
     std::shared_ptr<VROShaderModifier> modifier = std::make_shared<VROShaderModifier>(
@@ -1486,6 +1495,11 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
             std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
             uniform->setFloat(s ? s->_config.coverageRevealOpacityBoost : 0.5f);
+        });
+    modifier->setUniformBinder("cov_debug_normals", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s && s->_config.coverageDebugNormals ? 1.f : 0.f);
         });
 
     material->addShaderModifier(modifier);
