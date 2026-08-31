@@ -830,6 +830,28 @@ std::shared_ptr<VROGeometry> VROARWorldMesh::buildCoverageGeometry(std::shared_p
     // GROWTH FRONTIER. Marked per-vertex (texcoord V) so the shader can
     // glow precisely where the mesh is still growing, Polycam's strongest
     // "scan here next" cue.
+    // WELD coincident vertices first: the merged mesh concatenates ARKit's
+    // anchor chunks with separate (but positionally identical) vertices
+    // along chunk borders, so raw indices make every anchor seam look
+    // "used by one triangle" — false frontier stair-steps across walls
+    // that are fully scanned. Edge counting runs on weld ids instead.
+    std::vector<int> weldOf(numVertices);
+    {
+        std::unordered_map<uint64_t, int> weldMap;
+        weldMap.reserve(numVertices);
+        const float weldCell = 0.005f;
+        for (size_t i = 0; i < numVertices; i++) {
+            uint64_t key = coverageCellKey(vertices[i], weldCell);
+            auto found = weldMap.find(key);
+            if (found == weldMap.end()) {
+                weldMap.emplace(key, (int)i);
+                weldOf[i] = (int)i;
+            } else {
+                weldOf[i] = found->second;
+            }
+        }
+    }
+
     std::unordered_map<uint64_t, int> edgeUse;
     edgeUse.reserve(indices.size());
     auto edgeKey = [](int a, int b) -> uint64_t {
@@ -838,9 +860,10 @@ std::shared_ptr<VROGeometry> VROARWorldMesh::buildCoverageGeometry(std::shared_p
         return ((uint64_t)hi << 32) | lo;
     };
     for (size_t i = 0; i + 2 < indices.size(); i += 3) {
-        edgeUse[edgeKey(indices[i],     indices[i + 1])]++;
-        edgeUse[edgeKey(indices[i + 1], indices[i + 2])]++;
-        edgeUse[edgeKey(indices[i + 2], indices[i])]++;
+        int a = weldOf[indices[i]], b = weldOf[indices[i + 1]], c = weldOf[indices[i + 2]];
+        if (a != b) edgeUse[edgeKey(a, b)]++;
+        if (b != c) edgeUse[edgeKey(b, c)]++;
+        if (c != a) edgeUse[edgeKey(c, a)]++;
     }
     std::vector<uint8_t> onBoundary(numVertices, 0);
     for (const auto& kv : edgeUse) {
@@ -850,6 +873,11 @@ std::shared_ptr<VROGeometry> VROARWorldMesh::buildCoverageGeometry(std::shared_p
             if (a < numVertices) onBoundary[a] = 1;
             if (b < numVertices) onBoundary[b] = 1;
         }
+    }
+    // Boundary status lives on the weld representative — copy it back to
+    // every coincident duplicate so seam-adjacent triangles agree.
+    for (size_t i = 0; i < numVertices; i++) {
+        if (onBoundary[weldOf[i]]) onBoundary[i] = 1;
     }
 
     // Per-vertex birth time (texcoord U): the first moment this vertex's
@@ -976,6 +1004,8 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         "uniform highp float cov_boundary_intensity;",
         "uniform highp vec3  cov_boundary_color;",
         "uniform highp float cov_boundary_pulse;",
+        "uniform highp float cov_boundary_fill;",
+        "uniform highp float cov_edge_dash;",
 
         // Hemisphere relief: up-facing bright, sides mid, down-facing dim.
         // With flat (per-face) normals this shades the faceted mosaic.
@@ -1002,18 +1032,27 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         // exactly there. (Smooth-shading mode has no jumps: no lines.)
         "highp vec3 cov_nfw = fwidth(_surface.normal);",
         "highp float cov_edge = clamp((cov_nfw.x + cov_nfw.y + cov_nfw.z) * 4.0, 0.0, 1.0) * cov_edge_intensity;",
+        // Dash mask: a world-space stripe field breaks the hairlines into
+        // Polycam's dotted wireframe. The (1, 1.31, 1.73) mix keeps the
+        // stripes from vanishing on any one axis-aligned edge direction.
+        "highp float cov_dash_wave = fract(dot(_surface.position.xyz, vec3(1.0, 1.31, 1.73)) * max(cov_edge_dash, 0.001));",
+        "cov_edge *= mix(1.0, step(0.42, cov_dash_wave), step(0.001, cov_edge_dash));",
         "cov_col = mix(cov_col, cov_edge_color, cov_edge);",
 
         // Growth frontier: texcoord V is 1 at open-boundary vertices and
-        // interpolates to 0 into the mesh — a breathing rim right where
-        // the scan is still growing.
+        // interpolates to 0 into the mesh. Shape by cov_boundary_fill:
+        // 0 = thin breathing rim (v^2), 1 = solid patches over the whole
+        // frontier ring of triangles (Polycam's blue fill).
         "highp float cov_bfield = clamp(_surface.diffuse_texcoord.y, 0.0, 1.0);",
         "highp float cov_pulse = 0.75 + 0.25 * sin(cov_time * cov_boundary_pulse);",
-        "highp float cov_rim = cov_boundary_intensity * cov_bfield * cov_bfield * cov_pulse;",
+        "highp float cov_bshape = mix(cov_bfield * cov_bfield, smoothstep(0.12, 0.5, cov_bfield), clamp(cov_boundary_fill, 0.0, 1.0));",
+        "highp float cov_rim = cov_boundary_intensity * cov_bshape * cov_pulse;",
         "cov_col = mix(cov_col, cov_boundary_color, clamp(cov_rim, 0.0, 0.95));",
 
-        // Fresh area, edges and the frontier all read more solid.
-        "highp float cov_alpha = clamp(cov_opacity * (1.0 + 0.5 * clamp(cov_reveal, 0.0, 1.0) + 0.9 * clamp(cov_rim, 0.0, 1.0)) + 0.3 * cov_edge, 0.0, 1.0);",
+        // Fresh area brightens the film; edges and the frontier carry
+        // their OWN alpha so a near-transparent interior (wireframe looks)
+        // still shows crisp lines and a solid frontier.
+        "highp float cov_alpha = clamp(cov_opacity * (1.0 + 0.5 * clamp(cov_reveal, 0.0, 1.0)) + 0.9 * clamp(cov_rim, 0.0, 1.0) + 0.35 * cov_edge, 0.0, 1.0);",
         "_surface.diffuse_color = vec4(cov_col, cov_alpha);",
     };
     std::shared_ptr<VROShaderModifier> modifier = std::make_shared<VROShaderModifier>(
@@ -1104,6 +1143,16 @@ std::shared_ptr<VROMaterial> VROARWorldMesh::createCoverageMaterial() {
         [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
             std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
             uniform->setFloat(s ? s->_config.coverageBoundaryPulseSpeed : 2.6f);
+        });
+    modifier->setUniformBinder("cov_boundary_fill", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageBoundaryFill : 0.f);
+        });
+    modifier->setUniformBinder("cov_edge_dash", VROShaderProperty::Float,
+        [weakSelf](VROUniform *uniform, const VROGeometry *, const VROMaterial *) {
+            std::shared_ptr<VROARWorldMesh> s = weakSelf.lock();
+            uniform->setFloat(s ? s->_config.coverageEdgeDash : 0.f);
         });
 
     material->addShaderModifier(modifier);
