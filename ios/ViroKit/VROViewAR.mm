@@ -651,6 +651,12 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
             return;
         }
 
+        // The render zoom the shot was framed with. The renderer crops the
+        // camera background to 1/zoom around the center (see renderFrame),
+        // so the still takes the same center crop — without it a 2x zoom
+        // saved a 1x photo while a recording of the same moment was zoomed.
+        float renderZoom = _arSession ? _arSession->getRenderZoom() : 1.0f;
+
         // The sensor frame arrives in landscape-right camera orientation;
         // record how the interface is oriented NOW (main thread) so the
         // async callback can rotate the frame to match what was on screen.
@@ -677,7 +683,7 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
         }
 
         // Capture high-resolution frame
-        bool supported = sessioniOS->captureHighResolutionFrame([self, fileName, saveToCamera, completionHandler, viewAspect, frameOrientation](
+        bool supported = sessioniOS->captureHighResolutionFrame([self, fileName, saveToCamera, completionHandler, viewAspect, frameOrientation, renderZoom](
                 CVPixelBufferRef image, VROMatrix4f cameraTransform, NSError *error) {
             @autoreleasepool {
                 if (error || !image) {
@@ -706,6 +712,16 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
                     crop = CGRectMake(cameraExtent.origin.x,
                                       cameraExtent.origin.y + (cameraExtent.size.height - cropHeight) / 2.0,
                                       cameraExtent.size.width, cropHeight);
+                }
+                // Zoom: the same 1/zoom center crop the renderer applies to
+                // the camera background. Pixel count shrinks with the zoom;
+                // that is the framing the user chose.
+                if (renderZoom > 1.0f) {
+                    CGFloat zoomedWidth = crop.size.width / renderZoom;
+                    CGFloat zoomedHeight = crop.size.height / renderZoom;
+                    crop = CGRectMake(crop.origin.x + (crop.size.width - zoomedWidth) / 2.0,
+                                      crop.origin.y + (crop.size.height - zoomedHeight) / 2.0,
+                                      zoomedWidth, zoomedHeight);
                 }
                 cameraImage = [[cameraImage imageByCroppingToRect:crop]
                                imageByApplyingTransform:CGAffineTransformMakeTranslation(-crop.origin.x,
