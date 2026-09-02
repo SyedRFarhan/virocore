@@ -1,6 +1,6 @@
 [
   {
-    "shortDescription" : "Depth Anything V2 vits (with ImageNet normalization)",
+    "shortDescription" : "Depth Anything V2 vits, METRIC (Hypersim indoor, max_depth 20 m), ImageNet normalization in-graph. Output: depth in meters [1,518,518].",
     "metadataOutputVersion" : "3.0",
     "outputSchema" : [
       {
@@ -14,11 +14,11 @@
         "type" : "MultiArray"
       }
     ],
-    "version" : "2.0",
+    "version" : "2.0-metric-hypersim",
     "modelParameters" : [
 
     ],
-    "author" : "TikTok \/ Depth Anything Team",
+    "author" : "TikTok \/ Depth Anything Team (metric fine-tune); CoreML export for ViroKit REP-947",
     "specificationVersion" : 6,
     "storagePrecision" : "Float16",
     "mlProgramOperationTypeHistogram" : {
@@ -32,14 +32,15 @@
       "Gelu" : 12,
       "UpsampleBilinear" : 5,
       "Softmax" : 12,
-      "Mul" : 38,
+      "Mul" : 39,
       "Cast" : 2,
       "Reshape" : 29,
       "Add" : 35,
       "ConvTranspose" : 2,
-      "Relu" : 16,
-      "Squeeze" : 1,
-      "Conv" : 31
+      "Relu" : 15,
+      "Sigmoid" : 1,
+      "Conv" : 31,
+      "Squeeze" : 1
     },
     "computePrecision" : "Mixed (Float16, Float32, Int32)",
     "stateSchema" : [
@@ -72,12 +73,12 @@
       }
     ],
     "userDefinedMetadata" : {
-      "com.github.apple.coremltools.conversion_date" : "2026-01-30",
+      "com.github.apple.coremltools.conversion_date" : "2026-09-01",
       "com.github.apple.coremltools.source" : "torch==2.7.0",
       "com.github.apple.coremltools.version" : "9.0",
       "com.github.apple.coremltools.source_dialect" : "TorchScript"
     },
-    "generatedClassName" : "DepthAnythingV2",
+    "generatedClassName" : "DepthAnythingV2_metric_indoor",
     "method" : "predict"
   }
 ]

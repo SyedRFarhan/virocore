@@ -195,6 +195,7 @@ VROARSessioniOS::VROARSessioniOS(VROTrackingType trackingType,
       _monocularDepthEnabled(false),
       _preferMonocularDepth(false),
       _monocularDepthLoading(false),
+      _monocularDepthPreloadRequested(false),
       _monocularDepthScale(1.0f),
       _monocularDepthTargetFPS(0),
       _frontCameraEnabled(false),
@@ -484,7 +485,31 @@ void VROARSessioniOS::setVideoQuality(VROVideoQuality quality) {
       // targets. In that case, we'll skip the following and run session with
       // default videoformat value
       if (numberOfSupportedVideoFormats > 0) {
-        if (quality == VROVideoQuality::High) {
+        if (quality == VROVideoQuality::Medium) {
+          // Tallest format with height <= 1440; among those, the lowest fps.
+          // Falls back to the lowest format if nothing fits (never 4K).
+          ARVideoFormat *chosen = nil;
+          for (ARVideoFormat *format in videoFormats) {
+            if (format.imageResolution.height > 1440) continue;
+            if (!chosen ||
+                format.imageResolution.height > chosen.imageResolution.height ||
+                (format.imageResolution.height == chosen.imageResolution.height &&
+                 format.framesPerSecond < chosen.framesPerSecond)) {
+              chosen = format;
+            }
+          }
+          if (!chosen) {
+            for (ARVideoFormat *format in videoFormats) {
+              if (!chosen || format.imageResolution.height < chosen.imageResolution.height) {
+                chosen = format;
+              }
+            }
+          }
+          ((ARWorldTrackingConfiguration *)_sessionConfiguration).videoFormat = chosen;
+          NSLog(@"[ViroAR] videoQuality Medium -> %.0fx%.0f @ %ld fps",
+                chosen.imageResolution.width, chosen.imageResolution.height,
+                (long)chosen.framesPerSecond);
+        } else if (quality == VROVideoQuality::High) {
           ARVideoFormat *highestFormat;
           float high = 0;
           for (ARVideoFormat *format in videoFormats) {
@@ -1388,19 +1413,11 @@ bool VROARSessioniOS::isOcclusionModeSupported(VROOcclusionMode mode) const {
         return true;
       }
 
-      // Fallback: monocular depth estimation support (model + device)
+      // Fallback: monocular depth estimation support (model + device).
+      // Same candidate list the loader uses, so "supported" and "loads"
+      // can never disagree about which file counts.
       if (VROMonocularDepthEstimator::isSupported()) {
-        NSBundle *frameworkBundle = [NSBundle bundleForClass:[VROARKitSessionDelegate class]];
-        if (!frameworkBundle) {
-          frameworkBundle = [NSBundle mainBundle];
-        }
-
-        NSString *bundledPath = [frameworkBundle pathForResource:@"DepthPro" ofType:@"mlmodelc"];
-        if (!bundledPath) {
-          bundledPath = [[NSBundle mainBundle] pathForResource:@"DepthPro" ofType:@"mlmodelc"];
-        }
-
-        return bundledPath != nil;
+        return isMonocularDepthModelBundled();
       }
       return false;
         } else if (mode == VROOcclusionMode::PeopleOnly) {
@@ -1422,66 +1439,13 @@ void VROARSessioniOS::setMonocularDepthEnabled(bool enabled) {
       _monocularDepthLoading ? "true" : "false",
       _monocularDepthEstimator ? "initialized" : "null");
 
-  if (enabled && !_monocularDepthEstimator && !_monocularDepthLoading) {
-    _monocularDepthLoading = true;
-    NSLog(@"Starting async DepthPro model load on background queue");
-    pinfo("Starting async DepthPro model load on background queue");
-
-    std::weak_ptr<VROARSessioniOS> weakSelf = shared_from_this();
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      auto strongSelf = weakSelf.lock();
-      if (!strongSelf) {
-        return;
-      }
-
-      // If monocular depth was disabled while loading, skip initialization
-      if (!strongSelf->_monocularDepthEnabled) {
-        strongSelf->_monocularDepthLoading = false;
-        return;
-      }
-
-      // Try framework bundle first (model bundled in ViroKit)
-      NSBundle *frameworkBundle = [NSBundle bundleForClass:[VROARKitSessionDelegate class]];
-
-      // Fallback to main app bundle (for custom deployments)
-      if (!frameworkBundle) {
-        frameworkBundle = [NSBundle mainBundle];
-      }
-
-      // Priority order: DAv2 metric indoor > DepthPro > DAv2 relative (needs calibration)
-      // DAv2-metric-hypersim gives the best indoor AR accuracy at same speed as DepthPro.
-      NSArray<NSString *> *candidates = @[
-          @"DepthAnythingV2_metric_indoor",   // DAv2 metric, Hypersim-trained (best indoor)
-          @"DepthAnythingV2_metric_outdoor",  // DAv2 metric, KITTI-trained
-          @"DepthPro",                         // Apple DepthPro metric
-          @"DepthAnythingV2",                  // DAv2 relative (needs _depthScaleFactor calibration)
-      ];
-
-      NSString *bundledPath = nil;
-      for (NSString *name in candidates) {
-          bundledPath = [frameworkBundle pathForResource:name ofType:@"mlmodelc"];
-          if (!bundledPath) {
-              bundledPath = [[NSBundle mainBundle] pathForResource:name ofType:@"mlmodelc"];
-          }
-          if (bundledPath) {
-              NSLog(@"[ViroDepth] Using depth model: %@ at %@", name, bundledPath);
-              break;
-          }
-      }
-
-      if (bundledPath) {
-        strongSelf->initializeMonocularDepthEstimator(bundledPath);
-      } else {
-        NSLog(@"No depth model found in bundle - tried: %@", [candidates componentsJoinedByString:@", "]);
-        pwarn("No monocular depth model found in bundle");
-      }
-
-      strongSelf->_monocularDepthLoading = false;
-      NSLog(@"Monocular depth model load finished (estimator=%s)", strongSelf->_monocularDepthEstimator ? "initialized" : "failed");
-      pinfo("Monocular depth model load finished (estimator=%s)",
-          strongSelf->_monocularDepthEstimator ? "initialized" : "failed");
-    });
-  } else if (!enabled) {
+  if (enabled) {
+    loadMonocularDepthEstimatorAsync();
+  } else if (_monocularDepthPreloadRequested) {
+    // On-demand depth keeps the model resident; only the per-frame loop stops.
+    NSLog(@"Disabling per-frame monocular depth; estimator kept for on-demand depth");
+    pinfo("Disabling per-frame monocular depth; estimator kept for on-demand depth");
+  } else {
     _monocularDepthLoading = false;
     NSLog(@"Disabling monocular depth, clearing estimator");
     pinfo("Disabling monocular depth, clearing estimator");
@@ -1489,7 +1453,84 @@ void VROARSessioniOS::setMonocularDepthEnabled(bool enabled) {
     if (_monocularDepthEstimator) {
       _monocularDepthEstimator.reset();
     }
+  }
+}
+
+NSString *VROARSessioniOS::bundledMonocularDepthModelPath() {
+    // Try framework bundle first (model bundled in ViroKit)
+    NSBundle *frameworkBundle = [NSBundle bundleForClass:[VROARKitSessionDelegate class]];
+
+    // Fallback to main app bundle (for custom deployments)
+    if (!frameworkBundle) {
+        frameworkBundle = [NSBundle mainBundle];
     }
+
+    // Priority order: DAv2 metric indoor > DepthPro > DAv2 relative (needs calibration)
+    // DAv2-metric-hypersim gives the best indoor AR accuracy at same speed as DepthPro.
+    NSArray<NSString *> *candidates = @[
+        @"DepthAnythingV2_metric_indoor",   // DAv2 metric, Hypersim-trained (best indoor)
+        @"DepthAnythingV2_metric_outdoor",  // DAv2 metric, KITTI-trained
+        @"DepthPro",                         // Apple DepthPro metric
+        @"DepthAnythingV2",                  // DAv2 relative (needs _depthScaleFactor calibration)
+    ];
+
+    for (NSString *name in candidates) {
+        NSString *bundledPath = [frameworkBundle pathForResource:name ofType:@"mlmodelc"];
+        if (!bundledPath) {
+            bundledPath = [[NSBundle mainBundle] pathForResource:name ofType:@"mlmodelc"];
+        }
+        if (bundledPath) {
+            return bundledPath;
+        }
+    }
+    NSLog(@"No depth model found in bundle - tried: %@", [candidates componentsJoinedByString:@", "]);
+    return nil;
+}
+
+bool VROARSessioniOS::isMonocularDepthModelBundled() {
+    return bundledMonocularDepthModelPath() != nil;
+}
+
+void VROARSessioniOS::preloadMonocularDepthEstimator() {
+    _monocularDepthPreloadRequested = true;
+    loadMonocularDepthEstimatorAsync();
+}
+
+void VROARSessioniOS::loadMonocularDepthEstimatorAsync() {
+  if (_monocularDepthEstimator || _monocularDepthLoading) {
+    return;
+  }
+  _monocularDepthLoading = true;
+  NSLog(@"Starting async depth model load on background queue");
+  pinfo("Starting async depth model load on background queue");
+
+  std::weak_ptr<VROARSessioniOS> weakSelf = shared_from_this();
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    auto strongSelf = weakSelf.lock();
+    if (!strongSelf) {
+      return;
+    }
+
+    // If nothing wants the model any more (per-frame depth disabled while
+    // loading and no on-demand preload), skip initialization.
+    if (!strongSelf->_monocularDepthEnabled && !strongSelf->_monocularDepthPreloadRequested) {
+      strongSelf->_monocularDepthLoading = false;
+      return;
+    }
+
+    NSString *bundledPath = bundledMonocularDepthModelPath();
+    if (bundledPath) {
+      NSLog(@"[ViroDepth] Using depth model at %@", bundledPath);
+      strongSelf->initializeMonocularDepthEstimator(bundledPath);
+    } else {
+      pwarn("No monocular depth model found in bundle");
+    }
+
+    strongSelf->_monocularDepthLoading = false;
+    NSLog(@"Monocular depth model load finished (estimator=%s)", strongSelf->_monocularDepthEstimator ? "initialized" : "failed");
+    pinfo("Monocular depth model load finished (estimator=%s)",
+        strongSelf->_monocularDepthEstimator ? "initialized" : "failed");
+  });
 }
 
 bool VROARSessioniOS::isMonocularDepthEnabled() const {

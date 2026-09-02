@@ -956,7 +956,7 @@
 		EAD7E32D2DFA518AEAAB48C2 /* BuildFile in Frameworks */ = {isa = PBXBuildFile; };
 		F1A3B5CA2F01D8B000AB12CD /* VROARHitTestResultiOS.h in Headers */ = {isa = PBXBuildFile; fileRef = F1A3B5C72F01D89E00AB12CD /* VROARHitTestResultiOS.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		F1A3B5CB2F01D8B000AB12CD /* VROARHitTestResultiOS.mm in Sources */ = {isa = PBXBuildFile; fileRef = F1A3B5C82F01D89E00AB12CD /* VROARHitTestResultiOS.mm */; };
-		F1A3B5CC2F01D8B400AB12CD /* DepthPro.mlmodelc in Resources */ = {isa = PBXBuildFile; fileRef = F1A3B5C92F01D8A200AB12CD /* DepthPro.mlmodelc */; };
+		F1A3B5CC2F01D8B400AB12CD /* DepthAnythingV2_metric_indoor.mlmodelc in Resources */ = {isa = PBXBuildFile; fileRef = F1A3B5C92F01D8A200AB12CD /* DepthAnythingV2_metric_indoor.mlmodelc */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -1976,7 +1976,7 @@
 		EFE739A6468B94B79ECAD5E5 /* Pods-ViroSample.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-ViroSample.debug.xcconfig"; path = "Target Support Files/Pods-ViroSample/Pods-ViroSample.debug.xcconfig"; sourceTree = "<group>"; };
 		F1A3B5C72F01D89E00AB12CD /* VROARHitTestResultiOS.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VROARHitTestResultiOS.h; sourceTree = "<group>"; };
 		F1A3B5C82F01D89E00AB12CD /* VROARHitTestResultiOS.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = VROARHitTestResultiOS.mm; sourceTree = "<group>"; };
-		F1A3B5C92F01D8A200AB12CD /* DepthPro.mlmodelc */ = {isa = PBXFileReference; lastKnownFileType = folder; path = DepthPro.mlmodelc; sourceTree = "<group>"; };
+		F1A3B5C92F01D8A200AB12CD /* DepthAnythingV2_metric_indoor.mlmodelc */ = {isa = PBXFileReference; lastKnownFileType = folder; path = DepthAnythingV2_metric_indoor.mlmodelc; sourceTree = "<group>"; };
 		F9B82612817440F78645E050 /* VROAudioPlayerStreamiOS.mm */ = {isa = PBXFileReference; explicitFileType = sourcecode.cpp.objcpp; fileEncoding = 4; path = VROAudioPlayerStreamiOS.mm; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -2889,7 +2889,7 @@
 				8FAE5052222C6BF10043220B /* hourglass_2_1_ds_t.mlmodel */,
 				8FAE5053222C6BF10043220B /* hourglass_2_1_t.mlmodel */,
 				8FAE50432228D46D0043220B /* hourglass_2_1.mlmodel */,
-				F1A3B5C92F01D8A200AB12CD /* DepthPro.mlmodelc */,
+				F1A3B5C92F01D8A200AB12CD /* DepthAnythingV2_metric_indoor.mlmodelc */,
 			);
 			name = Models;
 			sourceTree = "<group>";
@@ -4156,7 +4156,7 @@
 				8F0FE67A1CD3DFF800A4C297 /* image_fsh.glsl in Resources */,
 				8FB3286D203369740026375A /* constant_q_fsh_adreno.glsl in Resources */,
 				8FC6E1DB1CECB376008EFD5F /* constant_q_fsh.glsl in Resources */,
-				F1A3B5CC2F01D8B400AB12CD /* DepthPro.mlmodelc in Resources */,
+				F1A3B5CC2F01D8B400AB12CD /* DepthAnythingV2_metric_indoor.mlmodelc in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

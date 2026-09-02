@@ -1838,16 +1838,9 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 }
 
 - (BOOL)isMonocularDepthModelAvailable {
-    // Check framework bundle first (model bundled in ViroKit)
-    NSBundle *frameworkBundle = [NSBundle bundleForClass:[VROViewAR class]];
-    NSString *bundledPath = [frameworkBundle pathForResource:@"DepthPro" ofType:@"mlmodelc"];
-    
-    // Fallback to main app bundle (for custom deployments)
-    if (!bundledPath) {
-        bundledPath = [[NSBundle mainBundle] pathForResource:@"DepthPro" ofType:@"mlmodelc"];
-    }
-    
-    return bundledPath != nil;
+    // Same candidate list the session loader uses (metric indoor first), so
+    // the answer here matches what will actually load.
+    return VROARSessioniOS::isMonocularDepthModelBundled();
 }
 
 - (void)setPreferMonocularDepth:(BOOL)prefer {

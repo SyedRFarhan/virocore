@@ -894,6 +894,144 @@ bool VROMonocularDepthEstimator::snapshotDepthBuffers(std::vector<float> &outDep
     return true;
 }
 
+#pragma mark - On-demand inference
+
+bool VROMonocularDepthEstimator::extractDepthArray(MLMultiArray *depthArray,
+                                                   std::vector<float> &outDepth,
+                                                   int &outWidth, int &outHeight) const {
+    if (!depthArray) return false;
+
+    NSArray<NSNumber *> *shape = depthArray.shape;
+    int height, width;
+    if (shape.count == 3) {
+        height = shape[1].intValue;
+        width = shape[2].intValue;
+    } else if (shape.count == 2) {
+        height = shape[0].intValue;
+        width = shape[1].intValue;
+    } else {
+        pwarn("VROMonocularDepthEstimator: Unexpected shape with %lu dimensions",
+              (unsigned long)shape.count);
+        return false;
+    }
+    if (width <= 0 || height <= 0) return false;
+
+    float *rawFloat = nullptr;
+    double *rawDouble = nullptr;
+    uint16_t *rawHalf = nullptr;
+    if (depthArray.dataType == MLMultiArrayDataTypeFloat32) {
+        rawFloat = (float *)depthArray.dataPointer;
+    } else if (depthArray.dataType == MLMultiArrayDataTypeDouble) {
+        rawDouble = (double *)depthArray.dataPointer;
+    } else if (depthArray.dataType == 65568 /* MLMultiArrayDataTypeFloat16 */) {
+        rawHalf = (uint16_t *)depthArray.dataPointer;
+    }
+
+    NSInteger strideY = width;
+    NSInteger strideX = 1;
+    if (depthArray.strides.count >= 2) {
+        if (shape.count == 3 && depthArray.strides.count >= 3) {
+            strideY = [depthArray.strides[1] integerValue];
+            strideX = [depthArray.strides[2] integerValue];
+        } else {
+            strideY = [depthArray.strides[depthArray.strides.count - 2] integerValue];
+            strideX = [depthArray.strides[depthArray.strides.count - 1] integerValue];
+        }
+        if (strideY < width || strideY > width * 2) {
+            strideY = width;
+            strideX = 1;
+        }
+    }
+
+    const float effectiveScale = (_calibrationMode == VROMonocularDepthCalibration::None)
+                                 ? 1.0f : _depthScaleFactor;
+
+    outDepth.resize((size_t)width * (size_t)height);
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            NSInteger rawIndex = y * strideY + x * strideX;
+            float rawVal = 0.0f;
+            if (rawFloat) {
+                rawVal = rawFloat[rawIndex];
+            } else if (rawHalf) {
+                rawVal = float16ToFloat32(rawHalf[rawIndex]);
+            } else if (rawDouble) {
+                rawVal = (float)rawDouble[rawIndex];
+            } else {
+                @try {
+                    NSArray *key = (shape.count == 3) ? @[@0, @(y), @(x)] : @[@(y), @(x)];
+                    rawVal = [[depthArray objectForKeyedSubscript:key] floatValue];
+                } @catch (NSException *e) {
+                    rawVal = 0.0f;
+                }
+            }
+            if (rawVal < 0.0f) rawVal = 0.0f;
+            outDepth[(size_t)y * width + x] = rawVal * effectiveScale;
+        }
+    }
+    outWidth = width;
+    outHeight = height;
+    return true;
+}
+
+bool VROMonocularDepthEstimator::estimateDepthSync(CIImage *image,
+                                                   CGImagePropertyOrientation orientation,
+                                                   std::vector<float> &outDepth,
+                                                   int &outWidth, int &outHeight) {
+    if (!image || !isAvailable()) return false;
+
+    // A private request: the live request's completion writes the live
+    // buffers, and this call must leave those alone.
+    __block MLMultiArray *depthArray = nil;
+    VNCoreMLRequest *request = [[VNCoreMLRequest alloc] initWithModel:_coreMLModel
+        completionHandler:^(VNRequest *req, NSError *err) {
+            if (err || req.results.count == 0) return;
+            VNObservation *obs = req.results.firstObject;
+            if ([obs isKindOfClass:[VNCoreMLFeatureValueObservation class]]) {
+                depthArray = ((VNCoreMLFeatureValueObservation *)obs).featureValue.multiArrayValue;
+            }
+        }];
+    request.imageCropAndScaleOption = VNImageCropAndScaleOptionScaleFill;
+
+    __block NSError *error = nil;
+    double startTime = VROTimeCurrentMillis();
+    dispatch_block_t work = ^{
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCIImage:image
+                                                                            orientation:orientation
+                                                                                options:@{}];
+        NSError *e = nil;
+        [handler performRequests:@[request] error:&e];
+        error = e;
+    };
+
+    // Serialize with the per-frame loop. dispatch_sync onto the queue we are
+    // already on would deadlock, so run inline in that case.
+    const char *current = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+    const char *ours = dispatch_queue_get_label(_depthQueue);
+    if (current && ours && strcmp(current, ours) == 0) {
+        work();
+    } else {
+        dispatch_sync(_depthQueue, work);
+    }
+
+    if (error) {
+        pwarn("VROMonocularDepthEstimator: on-demand inference failed: %s",
+              [[error localizedDescription] UTF8String]);
+        return false;
+    }
+    if (!depthArray) {
+        pwarn("VROMonocularDepthEstimator: on-demand inference returned no depth");
+        return false;
+    }
+
+    bool ok = extractDepthArray(depthArray, outDepth, outWidth, outHeight);
+    if (ok) {
+        pinfo("VROMonocularDepthEstimator: on-demand depth %dx%d in %.0fms",
+              outWidth, outHeight, VROTimeCurrentMillis() - startTime);
+    }
+    return ok;
+}
+
 #pragma mark - Configuration
 
 void VROMonocularDepthEstimator::setScaleFactor(float scale) {
