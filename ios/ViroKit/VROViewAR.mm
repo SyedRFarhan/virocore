@@ -104,6 +104,11 @@ struct VROScanWaveConfig {
     float accentColorG = 0.70f;
     float accentColorB = 1.0f;
     float accentIntensity = 0.0f;    // off by default
+
+    // Pulse of light (2.61.75)
+    float distanceFalloff = 0.22f;   // 1/(1+k*d): energy lost per metre of travel
+    float litStrength = 0.65f;       // 0-1: facing surfaces glow more than grazing ones
+    float echoIntensity = 0.35f;     // 0-1: second, dimmer band trailing the first
 };
 
 // ARKit's displayTransformForOrientation uses UIKit/Metal convention (y=0 at top of screen).
@@ -166,6 +171,18 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     float _scanWaveTotalDuration;
     int _scanWaveCurrentLoop;
     double _scanWaveLoopStartTime;
+
+    // Pulse-of-light shader inputs (2.61.75), refreshed every frame
+    float _scanProjScaleX;
+    float _scanProjScaleY;
+    float _scanDepthWidth;
+    float _scanDepthHeight;
+    // No-LiDAR devices: the mono estimator's per-frame loop runs only for
+    // the wave. Assume LiDAR until a frame says otherwise, so a LiDAR
+    // device never starts the model by mistake.
+    bool _scanWaveMonoLoop;
+    bool _lastFrameHadLiDAR;
+    double _scanWaveTriggeredAt;
 
     // Semantic debug overlay modifier and its state
     std::shared_ptr<VROShaderModifier> _semanticDebugModifier;
@@ -327,6 +344,13 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     _scanWaveEnabled = false;
     _scanWaveCompleted = false;
     _scanWaveStartTime = 0;
+    _scanProjScaleX = 1.0f;
+    _scanProjScaleY = 1.0f;
+    _scanDepthWidth = 256.0f;
+    _scanDepthHeight = 192.0f;
+    _scanWaveMonoLoop = false;
+    _lastFrameHadLiDAR = true;
+    _scanWaveTriggeredAt = 0;
     _semanticDebugModifierAdded = false;
     _semanticDebugEnabled = false;
 
@@ -1219,6 +1243,9 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
         float fovY = toDegrees(atan(1.0f / projection[5]) * 2.0);
         fov = VROFieldOfView(fovX / 2.0, fovX / 2.0, fovY / 2.0, fovY / 2.0);
     }
+    // The scan wave reconstructs view rays from these (zoom included).
+    _scanProjScaleX = projection[0];
+    _scanProjScaleY = projection[5];
 
     VROMatrix4f rotation = camera->getRotation();
     VROVector3f position = camera->getPosition();
@@ -1373,10 +1400,24 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     }
 
     // --- Scan wave effect ---
+    {
+        VROARFrameiOS *frameiOS = dynamic_cast<VROARFrameiOS *>(frame.get());
+        _lastFrameHadLiDAR = frameiOS && frameiOS->hasLiDARDepth();
+    }
+    // A wave waiting on depth that never comes (mono model still loading,
+    // estimator unavailable) must not stay armed forever.
+    if (_scanWaveEnabled && !_scanWaveCompleted && !depthTexture && _scanWaveTriggeredAt > 0 &&
+        VROTimeCurrentMillis() - _scanWaveTriggeredAt > 1500.0) {
+        _scanWaveEnabled = false;
+        _scanWaveCompleted = false;
+        [self _scanWaveFinished];
+    }
     // Active when enabled, not yet completed, depth data available, and depth debug is not active
     bool needsScanWave = _scanWaveEnabled && !_scanWaveCompleted && depthTexture && !_depthDebugEnabled;
 
     if (needsScanWave) {
+        _scanDepthWidth = (float)depthTexture->getWidth();
+        _scanDepthHeight = (float)depthTexture->getHeight();
         // Hydrate the depth texture so it's uploaded to the GPU
         if (!depthTexture->isHydrated()) {
             depthTexture->prewarm(_driver);
@@ -1602,6 +1643,35 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
                     uniform->setFloat(s ? s->_scanWaveConfig.accentIntensity : 0.0f);
                 });
 
+            // --- Pulse-of-light binders (2.61.75) ---
+            _scanWaveModifier->setUniformBinder("scan_proj_scale", VROShaderProperty::Vec2,
+                [weakSelf](VROUniform *uniform, const VROGeometry *geometry, const VROMaterial *material) {
+                    VROViewAR *s = weakSelf;
+                    if (s) { uniform->setVec2({s->_scanProjScaleX, s->_scanProjScaleY}); }
+                    else { uniform->setVec2({1.0f, 1.0f}); }
+                });
+            _scanWaveModifier->setUniformBinder("scan_depth_size", VROShaderProperty::Vec2,
+                [weakSelf](VROUniform *uniform, const VROGeometry *geometry, const VROMaterial *material) {
+                    VROViewAR *s = weakSelf;
+                    if (s) { uniform->setVec2({s->_scanDepthWidth, s->_scanDepthHeight}); }
+                    else { uniform->setVec2({256.0f, 192.0f}); }
+                });
+            _scanWaveModifier->setUniformBinder("scan_distance_falloff", VROShaderProperty::Float,
+                [weakSelf](VROUniform *uniform, const VROGeometry *geometry, const VROMaterial *material) {
+                    VROViewAR *s = weakSelf;
+                    uniform->setFloat(s ? s->_scanWaveConfig.distanceFalloff : 0.22f);
+                });
+            _scanWaveModifier->setUniformBinder("scan_lit_strength", VROShaderProperty::Float,
+                [weakSelf](VROUniform *uniform, const VROGeometry *geometry, const VROMaterial *material) {
+                    VROViewAR *s = weakSelf;
+                    uniform->setFloat(s ? s->_scanWaveConfig.litStrength : 0.65f);
+                });
+            _scanWaveModifier->setUniformBinder("scan_echo_intensity", VROShaderProperty::Float,
+                [weakSelf](VROUniform *uniform, const VROGeometry *geometry, const VROMaterial *material) {
+                    VROViewAR *s = weakSelf;
+                    uniform->setFloat(s ? s->_scanWaveConfig.echoIntensity : 0.35f);
+                });
+
             material->addShaderModifier(_scanWaveModifier);
             _scanWaveModifierAdded = true;
         }
@@ -1620,6 +1690,7 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
             // Reset state so JS can re-trigger by toggling enabled false→true
             _scanWaveEnabled = false;
             _scanWaveCompleted = false;
+            [self _scanWaveFinished];
         }
     }
 
@@ -1744,6 +1815,18 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     _scanWaveCurrentLoop = 0;
     _scanWaveCompleted = false;
     _scanWaveEnabled = true;
+    _scanWaveTriggeredAt = VROTimeCurrentMillis();
+
+    // No LiDAR: run the mono estimator's per-frame loop for this wave only.
+    // With the model preloaded for on-demand depth it starts at once and
+    // stays resident afterwards; otherwise it loads now and the wave waits
+    // for its first map (bounded above by the 1.5 s arm timeout).
+    std::shared_ptr<VROARSessioniOS> sessioniOS = std::dynamic_pointer_cast<VROARSessioniOS>(_arSession);
+    if (sessioniOS && !_lastFrameHadLiDAR && sessioniOS->isMonocularDepthSupported() &&
+        !sessioniOS->isMonocularDepthEnabled()) {
+        sessioniOS->setMonocularDepthEnabled(true);
+        _scanWaveMonoLoop = true;
+    }
 
     // NOTE: _scanWaveStartTime and _scanWaveLoopStartTime are deferred to the frame
     // where the modifier is first created (inside updateBackgroundOcclusionWithFrame:),
@@ -1753,6 +1836,21 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 - (void)stopScanWave {
     _scanWaveEnabled = false;
     _scanWaveCompleted = true;
+    [self _scanWaveFinished];
+}
+
+/// The wave is over (played out, stopped, or timed out waiting for depth):
+/// release what it borrowed. Only the loop THIS wave started is stopped.
+- (void)_scanWaveFinished {
+    _scanWaveTriggeredAt = 0;
+    if (!_scanWaveMonoLoop) {
+        return;
+    }
+    _scanWaveMonoLoop = false;
+    std::shared_ptr<VROARSessioniOS> sessioniOS = std::dynamic_pointer_cast<VROARSessioniOS>(_arSession);
+    if (sessioniOS && sessioniOS->isMonocularDepthEnabled()) {
+        sessioniOS->setMonocularDepthEnabled(false);
+    }
 }
 
 - (void)setScanWaveConfig:(NSDictionary *)config {
@@ -1786,6 +1884,9 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     if (config[@"detailMin"])        _scanWaveConfig.detailMin        = [config[@"detailMin"] floatValue];
     if (config[@"tonemapExposure"])  _scanWaveConfig.tonemapExposure  = [config[@"tonemapExposure"] floatValue];
     if (config[@"accentIntensity"])  _scanWaveConfig.accentIntensity  = [config[@"accentIntensity"] floatValue];
+    if (config[@"distanceFalloff"])  _scanWaveConfig.distanceFalloff  = [config[@"distanceFalloff"] floatValue];
+    if (config[@"litStrength"])      _scanWaveConfig.litStrength      = [config[@"litStrength"] floatValue];
+    if (config[@"echoIntensity"])    _scanWaveConfig.echoIntensity    = [config[@"echoIntensity"] floatValue];
 
     // Color arrays
     NSArray *waveCoreColor = config[@"waveCoreColor"];
@@ -1828,6 +1929,9 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     _scanWaveConfig.trailLength     = fmaxf(0.01f, _scanWaveConfig.trailLength);
     _scanWaveConfig.detailMin       = fminf(fmaxf(_scanWaveConfig.detailMin, 0.0f), 1.0f);
     _scanWaveConfig.tonemapExposure = fmaxf(0.1f, _scanWaveConfig.tonemapExposure);
+    _scanWaveConfig.distanceFalloff = fmaxf(0.0f, _scanWaveConfig.distanceFalloff);
+    _scanWaveConfig.litStrength     = fminf(fmaxf(_scanWaveConfig.litStrength, 0.0f), 1.0f);
+    _scanWaveConfig.echoIntensity   = fminf(fmaxf(_scanWaveConfig.echoIntensity, 0.0f), 1.0f);
 }
 
 #pragma mark - Monocular Depth Estimation

@@ -1409,128 +1409,167 @@ std::shared_ptr<VROShaderModifier> VROShaderFactory::createScanWaveModifier() {
 
      All parameters driven by uniform binders set by VROViewAR.
 
+     2.61.75 — the wave as a pulse of light: radial front (distance along
+     the view ray, not the depth plane), eased sweep, distance falloff,
+     depth-derived facing term, surface-anchored shimmer, luma restraint,
+     echo ring, and rims sampled one depth texel apart via the inverse of
+     the depth transform. Tuned in the Scan Wave Studio artifact.
+
      NOTE: Runs at Surface entry point AFTER YCbCr conversion,
      so _surface.diffuse_color already contains the camera RGB image.
      */
     std::vector<std::string> modifierCode = {
-        // --- Infrastructure uniforms (depth texture + coordinate mapping) ---
+        "// --- Infrastructure uniforms (depth texture + coordinate mapping) ---",
         "uniform sampler2D ar_depth_texture;",
         "// @sampler ar_depth_texture",
         "uniform highp vec3 ar_viewport_size;",
         "uniform highp mat4 ar_depth_texture_transform;",
-
-        // --- Timing ---
+        "// --- Timing ---",
         "uniform highp float scan_wave_time;",
         "uniform highp float scan_sweep_duration;",
         "uniform highp float scan_fade_duration;",
         "uniform highp float scan_max_depth;",
-
-        // --- Core wavefront ---
+        "// --- Core wavefront ---",
         "uniform highp float scan_core_band_width;",
         "uniform highp float scan_core_intensity;",
         "uniform highp vec3  scan_core_color;",
-
-        // --- Halo ---
+        "// --- Halo ---",
         "uniform highp float scan_halo_width;",
         "uniform highp float scan_halo_intensity;",
         "uniform highp vec3  scan_halo_color;",
-
-        // --- Rim glow ---
+        "// --- Rim glow ---",
         "uniform highp vec3  scan_rim_color;",
         "uniform highp float scan_rim_intensity;",
         "uniform highp float scan_rim_power;",
         "uniform highp float scan_edge_threshold;",
-
-        // --- Noise ---
+        "// --- Noise ---",
         "uniform highp vec3  scan_noise_tint;",
         "uniform highp float scan_noise_intensity;",
         "uniform highp float scan_noise_scale;",
         "uniform highp float scan_noise_speed;",
-
-        // --- Trailing falloff / compositing ---
+        "// --- Trailing falloff / compositing ---",
         "uniform highp float scan_trail_length;",
         "uniform highp float scan_detail_min;",
         "uniform highp float scan_tonemap_exposure;",
         "uniform highp vec3  scan_accent_color;",
         "uniform highp float scan_accent_intensity;",
-
-        // 1. Screen UV → depth UV
+        "// --- Pulse of light (2.61.75) ---",
+        "uniform highp vec2  scan_proj_scale;",
+        "uniform highp vec2  scan_depth_size;",
+        "uniform highp float scan_distance_falloff;",
+        "uniform highp float scan_lit_strength;",
+        "uniform highp float scan_echo_intensity;",
+        "",
+        "// 1. Screen UV (UIKit, y down) -> depth UV",
         "highp vec2 sw_screenUV = gl_FragCoord.xy / ar_viewport_size.xy;",
         "sw_screenUV.y = 1.0 - sw_screenUV.y;",
-        "highp vec2 sw_depthUV = (ar_depth_texture_transform * vec4(sw_screenUV, 0.0, 1.0)).xy;",
-        "sw_depthUV = clamp(sw_depthUV, 0.0, 1.0);",
-
-        // 2. Sample center depth + 4 neighbors (cross pattern)
+        "highp vec2 sw_depthUV = clamp((ar_depth_texture_transform * vec4(sw_screenUV, 0.0, 1.0)).xy, 0.0, 1.0);",
         "highp float sw_depth = texture(ar_depth_texture, sw_depthUV).r;",
-        "highp vec2 sw_texelSize = vec2(1.0) / ar_viewport_size.xy;",
-        "highp float sw_dL = texture(ar_depth_texture, (ar_depth_texture_transform * vec4(sw_screenUV + vec2(-sw_texelSize.x, 0.0), 0.0, 1.0)).xy).r;",
-        "highp float sw_dR = texture(ar_depth_texture, (ar_depth_texture_transform * vec4(sw_screenUV + vec2( sw_texelSize.x, 0.0), 0.0, 1.0)).xy).r;",
-        "highp float sw_dU = texture(ar_depth_texture, (ar_depth_texture_transform * vec4(sw_screenUV + vec2(0.0, -sw_texelSize.y), 0.0, 1.0)).xy).r;",
-        "highp float sw_dD = texture(ar_depth_texture, (ar_depth_texture_transform * vec4(sw_screenUV + vec2(0.0,  sw_texelSize.y), 0.0, 1.0)).xy).r;",
-
-        // 3. Depth gradient — normalized by depth to suppress far-range noise
+        "",
+        "// 2. Neighbors ONE DEPTH TEXEL apart. The transform is affine; its 2x2",
+        "//    inverse turns a depth-texel step into the screen step it came from,",
+        "//    so the gradient is the map's own gradient, not a blocky upscale of it.",
+        "highp mat2 sw_M = mat2(ar_depth_texture_transform[0].xy, ar_depth_texture_transform[1].xy);",
+        "highp mat2 sw_Minv = inverse(sw_M);",
+        "highp vec2 sw_tx = sw_Minv * vec2(1.0 / scan_depth_size.x, 0.0);",
+        "highp vec2 sw_ty = sw_Minv * vec2(0.0, 1.0 / scan_depth_size.y);",
+        "highp float sw_dL = texture(ar_depth_texture, clamp((ar_depth_texture_transform * vec4(sw_screenUV - sw_tx, 0.0, 1.0)).xy, 0.0, 1.0)).r;",
+        "highp float sw_dR = texture(ar_depth_texture, clamp((ar_depth_texture_transform * vec4(sw_screenUV + sw_tx, 0.0, 1.0)).xy, 0.0, 1.0)).r;",
+        "highp float sw_dU = texture(ar_depth_texture, clamp((ar_depth_texture_transform * vec4(sw_screenUV - sw_ty, 0.0, 1.0)).xy, 0.0, 1.0)).r;",
+        "highp float sw_dD = texture(ar_depth_texture, clamp((ar_depth_texture_transform * vec4(sw_screenUV + sw_ty, 0.0, 1.0)).xy, 0.0, 1.0)).r;",
+        "",
+        "// 3. View rays. NDC from the y-down screen UV; a screen step of (du,dv)",
+        "//    is an NDC step of (2du, -2dv). Depth is z along the camera axis, so",
+        "//    ray * depth is the view-space point.",
+        "highp vec2 sw_ndc = vec2(sw_screenUV.x * 2.0 - 1.0, 1.0 - sw_screenUV.y * 2.0);",
+        "highp vec2 sw_ndx = vec2(2.0 * sw_tx.x, -2.0 * sw_tx.y);",
+        "highp vec2 sw_ndy = vec2(2.0 * sw_ty.x, -2.0 * sw_ty.y);",
+        "highp vec3 sw_ray  = vec3(sw_ndc / scan_proj_scale, 1.0);",
+        "highp vec3 sw_rayL = vec3((sw_ndc - sw_ndx) / scan_proj_scale, 1.0);",
+        "highp vec3 sw_rayR = vec3((sw_ndc + sw_ndx) / scan_proj_scale, 1.0);",
+        "highp vec3 sw_rayU = vec3((sw_ndc - sw_ndy) / scan_proj_scale, 1.0);",
+        "highp vec3 sw_rayD = vec3((sw_ndc + sw_ndy) / scan_proj_scale, 1.0);",
+        "",
+        "// 4. Radial wavefront: distance from the phone along this pixel's ray, so",
+        "//    the front is a pulse leaving the device, not a plane sliding away.",
+        "highp float sw_dist = sw_depth * length(sw_ray);",
+        "",
+        "// 5. Depth gradient, normalized by depth to suppress far-range noise",
         "highp float sw_gradient = abs(sw_dR - sw_dL) + abs(sw_dD - sw_dU);",
         "highp float sw_gradientNorm = sw_gradient / max(sw_depth, 0.75);",
-
-        // 4. Soft rim glow — pow(smoothstep, 1/n) widens the glow around depth edges
         "highp float sw_rimBase = smoothstep(scan_edge_threshold, scan_edge_threshold * 4.0, sw_gradientNorm);",
         "highp float sw_rimGlow = pow(sw_rimBase, 1.0 / scan_rim_power);",
-
-        // 5. Wave progress
-        "highp float sw_progress = clamp(scan_wave_time / scan_sweep_duration, 0.0, 1.0);",
+        "",
+        "// 6. Wave progress, eased out: fast off the line, gentle arrival",
+        "highp float sw_t = clamp(scan_wave_time / scan_sweep_duration, 0.0, 1.0);",
+        "highp float sw_progress = 1.0 - pow(1.0 - sw_t, 2.2);",
         "highp float sw_scanDist = sw_progress * scan_max_depth;",
-
-        // 6. Two-zone wavefront
-        "highp float sw_coreBand = 1.0 - smoothstep(0.0, scan_core_band_width, abs(sw_depth - sw_scanDist));",
-        "highp float sw_haloBand = 1.0 - smoothstep(0.0, scan_halo_width, max(0.0, sw_scanDist - sw_depth));",
-        "sw_haloBand *= sw_haloBand;",                      // quadratic falloff
-        "sw_haloBand *= (1.0 - sw_coreBand);",              // exclude core from halo
-
-        // 7. Wave proximity mask — gates ALL secondary effects to the wavefront vicinity.
-        //    Anything far from the wave reads as pure camera feed.
-        "highp float sw_delta = sw_depth - sw_scanDist;",
+        "",
+        "// 7. The wave as a light: a depth-derived normal, and how squarely the",
+        "//    surface faces the phone. Grazing surfaces glow less than facing ones.",
+        "highp vec3 sw_P  = sw_ray * sw_depth;",
+        "highp vec3 sw_Px = sw_rayR * sw_dR - sw_rayL * sw_dL;",
+        "highp vec3 sw_Py = sw_rayU * sw_dU - sw_rayD * sw_dD;",
+        "highp vec3 sw_N  = normalize(cross(sw_Px, sw_Py));",
+        "highp float sw_facing = clamp(abs(dot(sw_N, -normalize(sw_P))), 0.0, 1.0);",
+        "highp float sw_lit = mix(1.0, mix(0.35, 1.0, sw_facing), scan_lit_strength);",
+        "",
+        "// 8. The pulse loses energy as it travels",
+        "highp float sw_atten = 1.0 / (1.0 + scan_distance_falloff * sw_scanDist);",
+        "",
+        "// 9. Two-zone wavefront + a dimmer echo trailing at 65% of the sweep",
+        "highp float sw_delta = sw_dist - sw_scanDist;",
+        "highp float sw_coreBand = 1.0 - smoothstep(0.0, scan_core_band_width, abs(sw_delta));",
+        "highp float sw_haloBand = 1.0 - smoothstep(0.0, scan_halo_width, max(0.0, sw_scanDist - sw_dist));",
+        "sw_haloBand *= sw_haloBand;",
+        "sw_haloBand *= (1.0 - sw_coreBand);",
+        "highp float sw_echoBand = (1.0 - smoothstep(0.0, scan_core_band_width * 1.6, abs(sw_dist - sw_scanDist * 0.65))) * scan_echo_intensity;",
+        "",
+        "// 10. Proximity masks gate every secondary effect to the wavefront",
         "highp float sw_proximityRadius = max(scan_core_band_width, scan_halo_width);",
         "highp float sw_waveProximity = 1.0 - smoothstep(0.0, sw_proximityRadius, abs(sw_delta));",
-
-        // 8. Trailing mask — rim glow only persists within trailLength behind the wavefront.
-        "highp float sw_trailDist = max(0.0, sw_scanDist - sw_depth);",
+        "highp float sw_trailDist = max(0.0, sw_scanDist - sw_dist);",
         "highp float sw_trailMask = 1.0 - smoothstep(0.0, scan_trail_length, sw_trailDist);",
-
-        // 9. Tight rim proximity — rim uses coreBW * 1.5 (not the wider haloWidth),
-        //    squared for faster falloff. Prevents full-scene outlines.
         "highp float sw_rimProxRadius = scan_core_band_width * 1.5;",
         "highp float sw_rimProximity = 1.0 - smoothstep(0.0, sw_rimProxRadius, abs(sw_delta));",
         "sw_rimProximity *= sw_rimProximity;",
-
-        // 10. Hash noise confined tightly to wavefront
-        "highp float sw_noise = fract(sin(dot(sw_screenUV * scan_noise_scale + scan_wave_time * scan_noise_speed, vec2(12.9898, 78.233))) * 43758.5453);",
+        "",
+        "// 11. Shimmer anchored to the surface: smooth value noise seeded by the",
+        "//     pixel's place AND its depth, so it rides the geometry instead of",
+        "//     swimming across the screen.",
+        "highp vec2 sw_np = sw_screenUV * scan_noise_scale * 0.35 * vec2(ar_viewport_size.x / ar_viewport_size.y, 1.0) + sw_depth * 2.5 + scan_wave_time * scan_noise_speed * 0.4;",
+        "highp vec2 sw_ni = floor(sw_np);",
+        "highp vec2 sw_nf = fract(sw_np);",
+        "sw_nf = sw_nf * sw_nf * (3.0 - 2.0 * sw_nf);",
+        "highp float sw_n00 = fract(sin(dot(sw_ni, vec2(12.9898, 78.233))) * 43758.5453);",
+        "highp float sw_n10 = fract(sin(dot(sw_ni + vec2(1.0, 0.0), vec2(12.9898, 78.233))) * 43758.5453);",
+        "highp float sw_n01 = fract(sin(dot(sw_ni + vec2(0.0, 1.0), vec2(12.9898, 78.233))) * 43758.5453);",
+        "highp float sw_n11 = fract(sin(dot(sw_ni + vec2(1.0, 1.0), vec2(12.9898, 78.233))) * 43758.5453);",
+        "highp float sw_noise = mix(mix(sw_n00, sw_n10, sw_nf.x), mix(sw_n01, sw_n11, sw_nf.x), sw_nf.y) * 1.6;",
         "highp float sw_noiseMask = smoothstep(0.0, scan_core_band_width, scan_core_band_width - abs(sw_delta));",
         "highp vec3 sw_noiseContrib = scan_noise_tint * sw_noise * scan_noise_intensity * sw_noiseMask;",
-
-        // 11. Global fade
+        "",
+        "// 12. Global fade, detail mask, leading-edge accent",
         "highp float sw_fade = 1.0 - smoothstep(scan_sweep_duration, scan_sweep_duration + scan_fade_duration, scan_wave_time);",
-
-        // 12. Detail mask — attenuate core/halo on flat surfaces, emphasize edges.
         "highp float sw_detailGain = mix(scan_detail_min, 1.0, sw_rimBase);",
-
-        // 13. Accent tint — thin color band at the leading edge of the wavefront
         "highp float sw_accentMask = smoothstep(0.0, scan_core_band_width * 0.5, scan_core_band_width * 0.5 - abs(sw_delta));",
         "highp vec3 sw_accentContrib = scan_accent_color * scan_accent_intensity * sw_accentMask;",
-
-        // 14. Combine — rim uses tight proximity + trail mask, core/halo use broad proximity
-        "highp vec3 sw_coreContrib  = scan_core_color * sw_coreBand * scan_core_intensity * sw_detailGain;",
-        "highp vec3 sw_haloContrib  = scan_halo_color * sw_haloBand * scan_halo_intensity * sw_waveProximity * sw_detailGain;",
-        "highp vec3 sw_rimContrib   = scan_rim_color  * sw_rimGlow  * scan_rim_intensity * sw_trailMask * sw_rimProximity;",
-        "highp vec3 sw_totalAdd     = (sw_coreContrib + sw_haloContrib + sw_rimContrib + sw_noiseContrib + sw_accentContrib) * sw_fade;",
-
-        // Skip pixels with no depth data
+        "",
+        "// 13. Combine; then restraint on pixels that are already bright, so",
+        "//     white walls don't blow out and dark corners still read.",
+        "highp vec3 sw_coreContrib = scan_core_color * (sw_coreBand + sw_echoBand) * scan_core_intensity * sw_detailGain * sw_lit;",
+        "highp vec3 sw_haloContrib = scan_halo_color * sw_haloBand * scan_halo_intensity * sw_waveProximity * sw_detailGain * sw_lit;",
+        "highp vec3 sw_rimContrib  = scan_rim_color * sw_rimGlow * scan_rim_intensity * sw_trailMask * sw_rimProximity;",
+        "highp vec3 sw_totalAdd = (sw_coreContrib + sw_haloContrib + sw_rimContrib + sw_noiseContrib + sw_accentContrib) * sw_fade * sw_atten;",
+        "highp float sw_luma = dot(_surface.diffuse_color.rgb, vec3(0.299, 0.587, 0.114));",
+        "sw_totalAdd *= (1.0 - 0.6 * sw_luma);",
+        "",
+        "// Skip pixels with no depth data",
         "if (sw_depth > 0.001) {",
-
-        // Screen blend — tonemap the additive contribution, then screen composite.
         "    highp vec3 sw_base = _surface.diffuse_color.rgb;",
         "    highp vec3 sw_add  = 1.0 - exp(-sw_totalAdd * scan_tonemap_exposure);",
         "    _surface.diffuse_color.rgb = sw_base + sw_add * (vec3(1.0) - sw_base);",
-        "}"
+        "}",
     };
 
     std::shared_ptr<VROShaderModifier> modifier = std::make_shared<VROShaderModifier>(
