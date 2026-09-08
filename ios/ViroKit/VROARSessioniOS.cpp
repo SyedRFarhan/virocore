@@ -551,9 +551,16 @@ bool VROARSessioniOS::captureHighResolutionFrame(
       return true;
     }
 
+    // The completion runs OFF the main thread. The render loop is a display
+    // link on the main run loop, so anything the caller does with a 12 MP
+    // frame (crop, encode, write) on main freezes the AR view for as long
+    // as it takes — about a second per still. The buffer stays retained
+    // until the completion returns; callers that need the main thread hop
+    // to it themselves, after the heavy work.
+    dispatch_queue_t workQueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     [_session captureHighResolutionFrameWithCompletion:^(ARFrame * _Nullable frame, NSError * _Nullable error) {
       if (error || !frame) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(workQueue, ^{
           completion(nil, VROMatrix4f::identity(), error);
         });
         return;
@@ -567,7 +574,7 @@ bool VROARSessioniOS::captureHighResolutionFrame(
       CVPixelBufferRef image = frame.capturedImage;
       CVPixelBufferRetain(image);
 
-      dispatch_async(dispatch_get_main_queue(), ^{
+      dispatch_async(workQueue, ^{
         completion(image, cameraTransform, nil);
         CVPixelBufferRelease(image);
       });

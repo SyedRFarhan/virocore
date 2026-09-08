@@ -25,6 +25,8 @@
 //  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #import "VROViewAR.h"
+#import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
 #import "VRORenderer.h"
 #include "VROARFrameiOS.h"
 #import "VROARSceneController.h"
@@ -706,12 +708,21 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
                 break;
         }
 
-        // Capture high-resolution frame
-        bool supported = sessioniOS->captureHighResolutionFrame([self, fileName, saveToCamera, completionHandler, viewAspect, frameOrientation, renderZoom](
+        // Capture high-resolution frame. The completion arrives on a
+        // background queue (VROARSessioniOS): the crop, the render and the
+        // encode happen there, and only the handler hops back to main. On
+        // main this was a ~1 s freeze of the AR view per still — the display
+        // link that drives rendering shares the thread.
+        void (^finish)(BOOL, NSURL *, NSInteger) = ^(BOOL success, NSURL *url, NSInteger code) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completionHandler(success, url, nil, code);
+            });
+        };
+        bool supported = sessioniOS->captureHighResolutionFrame([finish, fileName, saveToCamera, viewAspect, frameOrientation, renderZoom](
                 CVPixelBufferRef image, VROMatrix4f cameraTransform, NSError *error) {
             @autoreleasepool {
                 if (error || !image) {
-                    completionHandler(NO, nil, nil, 11); // Capture failed
+                    finish(NO, nil, 11); // Capture failed
                     return;
                 }
 
@@ -751,33 +762,37 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
                                imageByApplyingTransform:CGAffineTransformMakeTranslation(-crop.origin.x,
                                                                                          -crop.origin.y)];
 
-                // Create CIContext and render to CGImage
-                CIContext *context = [CIContext contextWithOptions:nil];
-                CGImageRef cgImage = [context createCGImage:cameraImage
-                                               fromRect:CGRectMake(0, 0, crop.size.width, crop.size.height)];
-                if (!cgImage) {
-                    completionHandler(NO, nil, nil, 12); // Render failed
-                    return;
-                }
-
-                // Convert to UIImage and save as PNG
-                UIImage *finalImage = [UIImage imageWithCGImage:cgImage];
-                CGImageRelease(cgImage);
-
                 // Create file path
                 NSString *tempDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ViroMediaTemp"];
                 [[NSFileManager defaultManager] createDirectoryAtPath:tempDir withIntermediateDirectories:YES attributes:nil error:nil];
-                NSString *fullFileName = [fileName stringByAppendingString:@".png"];
+                NSString *fullFileName = [fileName stringByAppendingString:@".jpg"];
                 NSURL *filePath = [NSURL fileURLWithPath:[tempDir stringByAppendingPathComponent:fullFileName]];
 
                 // Remove existing file if present
                 [[NSFileManager defaultManager] removeItemAtURL:filePath error:nil];
 
-                // Write PNG
-                NSData *pngData = UIImagePNGRepresentation(finalImage);
-                BOOL written = [pngData writeToURL:filePath atomically:YES];
+                // One pass, straight to JPEG: Core Image renders the cropped
+                // frame and encodes it in the same call, so there is no
+                // CGImage, no UIImage and no 20 MB PNG in between (the PNG
+                // encode alone was most of the second the old path cost, and
+                // the app only recoded it to JPEG anyway). The context is
+                // shared across stills — creating one is a GPU setup.
+                static CIContext *stillContext = nil;
+                static dispatch_once_t stillContextOnce;
+                dispatch_once(&stillContextOnce, ^{
+                    stillContext = [CIContext contextWithOptions:@{ kCIContextUseSoftwareRenderer: @NO }];
+                });
+                CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+                NSError *writeError = nil;
+                BOOL written = [stillContext writeJPEGRepresentationOfImage:cameraImage
+                                                                       toURL:filePath
+                                                                  colorSpace:colorSpace
+                                                                     options:@{ (id)kCGImageDestinationLossyCompressionQuality: @0.85 }
+                                                                       error:&writeError];
+                CGColorSpaceRelease(colorSpace);
                 if (!written) {
-                    completionHandler(NO, nil, nil, kVROViewErrorWriteToFile);
+                    NSLog(@"[VROViewAR] Hi-res still write failed: %@", writeError);
+                    finish(NO, nil, kVROViewErrorWriteToFile);
                     return;
                 }
 
@@ -788,16 +803,10 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
                                                                                      fileURL:filePath
                                                                                      options:nil];
                     } completionHandler:^(BOOL success, NSError *saveError) {
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            if (success) {
-                                completionHandler(YES, filePath, nil, kVROViewErrorNone);
-                            } else {
-                                completionHandler(NO, filePath, nil, kVROViewErrorWriteToFile);
-                            }
-                        });
+                        finish(success, filePath, success ? kVROViewErrorNone : kVROViewErrorWriteToFile);
                     }];
                 } else {
-                    completionHandler(YES, filePath, nil, kVROViewErrorNone);
+                    finish(YES, filePath, kVROViewErrorNone);
                 }
             }
         });

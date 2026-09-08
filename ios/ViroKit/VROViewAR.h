@@ -221,8 +221,12 @@ enum class VROCameraPosition;
 #pragma mark - High Resolution Photo
 
 /*
- Capture a high-resolution photo by compositing the AR scene with a high-res
- camera frame captured via ARKit's captureHighResolutionFrame (iOS 16+).
+ Capture a high-resolution still of the raw camera frame via ARKit's
+ captureHighResolutionFrame (iOS 16+), rotated to the interface orientation
+ and center-cropped to the view's aspect and the render zoom. Written as a
+ JPEG (quality 0.85) named <fileName>.jpg; the crop and encode run on a
+ background queue so the render loop never waits, and the completion
+ handler is called on the main thread.
 
  @param fileName The base filename (without extension)
  @param saveToCamera Whether to also save to the camera roll

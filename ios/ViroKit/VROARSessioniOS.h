@@ -126,6 +126,10 @@ public:
     /*
      Capture a high-resolution frame using ARKit's captureHighResolutionFrame (iOS 16+).
      Returns true if the capture was initiated, false if not supported.
+
+     The completion runs on a background queue, never on main: the render
+     loop lives on the main run loop and a 12 MP frame's crop and encode
+     would freeze it. The pixel buffer is valid until the completion returns.
      */
     bool captureHighResolutionFrame(
         std::function<void(CVPixelBufferRef image, VROMatrix4f cameraTransform, NSError *error)> completion);
