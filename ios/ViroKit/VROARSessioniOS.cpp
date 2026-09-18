@@ -1179,7 +1179,7 @@ std::unique_ptr<VROARFrame> &VROARSessioniOS::updateFrame() {
         [_cloudAnchorProviderRV updateWithFrame:arFrame];
       }
       if (_recorder && _recorder->getStatus() == VROARRecordingStatus::Recording) {
-        _recorder->recordFrame(arFrame);
+        _recorder->recordFrame(arFrame, _orientation);
       }
     }
   }

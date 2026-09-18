@@ -38,6 +38,8 @@ VROARSessionRecorderIOS::VROARSessionRecorderIOS() :
     _videoAdaptor(nil),
     _loggedPixelFormatMismatch(false),
     _recordVideo(true),
+    _videoFollowsOrientation(false),
+    _videoRotationDegrees(90),
     _videoDisabled(false),
     _videoWidth(0),
     _videoHeight(0),
@@ -78,6 +80,8 @@ bool VROARSessionRecorderIOS::start(const VROARRecordingConfig &config,
     // disabled from the first frame, recordFrame() never grabs the pixel
     // buffer, never creates a writer, and writes a pose for every frame.
     _recordVideo = config.recordVideo;
+    _videoFollowsOrientation = config.videoFollowsOrientation;
+    _videoRotationDegrees = 90;
     _videoDisabled = !config.recordVideo;
     _videoWidth = 0;
     _videoHeight = 0;
@@ -244,12 +248,12 @@ void VROARSessionRecorderIOS::writeHeaderIfNeeded(ARFrame *frame) {
     snprintf(buf, sizeof(buf),
         "{\"type\":\"header\",\"intrinsics\":{\"fx\":%.4f,\"fy\":%.4f,\"cx\":%.4f,\"cy\":%.4f,\"width\":%d,\"height\":%d},"
         "\"extrinsics\":{\"q_imu_cam\":[0,0,0,1],\"p_imu_cam\":[0,0,0],\"time_offset\":0.0},"
-        "\"clock\":{\"t_ns\":%lld,\"wall_ms\":%.3f},\"video\":%s}",
+        "\"clock\":{\"t_ns\":%lld,\"wall_ms\":%.3f},\"video\":%s,\"video_rotation\":%d}",
         intrinsics.columns[0][0], intrinsics.columns[1][1],
         intrinsics.columns[2][0], intrinsics.columns[2][1],
         (int)res.width, (int)res.height,
         (long long)(frame.timestamp * 1e9), wallMsAtFrame,
-        _recordVideo ? "true" : "false");
+        _recordVideo ? "true" : "false", _videoRotationDegrees);
 
     std::lock_guard<std::mutex> lock(_sidecarMutex);
     _sidecar << buf << "\n";
@@ -325,7 +329,7 @@ void VROARSessionRecorderIOS::flushBufferedLinesSorted() {
     _bufferedLines.clear();
 }
 
-void VROARSessionRecorderIOS::recordFrame(ARFrame *frame) {
+void VROARSessionRecorderIOS::recordFrame(ARFrame *frame, VROCameraOrientation orientation) {
     // Held for the whole call (including appendPixelBuffer below) so this can
     // never interleave with stop()'s status-flip + markAsFinished — see the
     // _stateMutex comment in the header.
@@ -344,6 +348,18 @@ void VROARSessionRecorderIOS::recordFrame(ARFrame *frame) {
         _startTimestamp = frame.timestamp;
     }
 
+    // The take's presentation rotation is fixed at its first frame: the sensor
+    // image is landscape with the home edge on the right, so that orientation
+    // needs no turn, the other landscape a half turn, and portrait the 90°
+    // this recorder has always written.
+    if (!_wroteHeader && _videoFollowsOrientation) {
+        switch (orientation) {
+            case VROCameraOrientation::LandscapeRight: _videoRotationDegrees = 0; break;
+            case VROCameraOrientation::LandscapeLeft: _videoRotationDegrees = 180; break;
+            case VROCameraOrientation::PortraitUpsideDown: _videoRotationDegrees = 270; break;
+            default: _videoRotationDegrees = 90; break;
+        }
+    }
     writeHeaderIfNeeded(frame);
 
     // Config-off and mid-session failure share one gate: no buffer, no
@@ -392,7 +408,16 @@ void VROARSessionRecorderIOS::recordFrame(ARFrame *frame) {
                 // Container-level only, like Android's setOrientationHint(90): frames
                 // stay sensor-native so they still match session.jsonl's intrinsics.
                 // Exact matrix; CGAffineTransformMakeRotation(M_PI_2) leaves 6.12e-17.
-                _videoWriterInput.transform = CGAffineTransformMake(0, 1, -1, 0, 0, 0);
+                // 90 is the portrait turn (the only one before videoFollowsOrientation).
+                if (_videoRotationDegrees == 0) {
+                    _videoWriterInput.transform = CGAffineTransformIdentity;
+                } else if (_videoRotationDegrees == 180) {
+                    _videoWriterInput.transform = CGAffineTransformMake(-1, 0, 0, -1, 0, 0);
+                } else if (_videoRotationDegrees == 270) {
+                    _videoWriterInput.transform = CGAffineTransformMake(0, -1, 1, 0, 0, 0);
+                } else {
+                    _videoWriterInput.transform = CGAffineTransformMake(0, 1, -1, 0, 0, 0);
+                }
 
                 NSDictionary *pixelBufferAttributes = @{
                     (id)kCVPixelBufferPixelFormatTypeKey: @(kExpectedPixelFormat),

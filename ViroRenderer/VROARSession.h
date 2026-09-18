@@ -154,6 +154,14 @@ struct VROARRecordingConfig {
      every ARFrame.
      */
     bool recordVideo = true;
+    /*
+     When true, video.mp4's container rotation follows the interface orientation
+     the take started in (portrait 90, landscape 0 or 180). When false (the
+     default, and the behaviour before this flag), it is always the portrait
+     90. Frames stay sensor-native either way, so they keep matching
+     session.jsonl's intrinsics; the header's video_rotation says which.
+     */
+    bool videoFollowsOrientation = false;
 };
 
 /*

@@ -387,7 +387,7 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
         _arSession = std::make_shared<VROARSessioniOS>(_trackingType, _worldAlignment, _driver);
     }
 
-    _arSession->setOrientation(VROConvert::toCameraOrientation([[UIApplication sharedApplication] statusBarOrientation]));
+    _arSession->setOrientation(VROConvert::toCameraOrientation([self currentInterfaceOrientation]));
     _inputController->setSession(std::dynamic_pointer_cast<VROARSession>(_arSession));
     
     /*
@@ -869,11 +869,40 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 
 #pragma mark - Settings and Notifications
 
-- (void)orientationDidChange:(NSNotification *)notification {
+// The interface orientation of the window this view is in. The status-bar
+// APIs this file used are deprecated since iOS 13, know nothing of scenes,
+// and fire at status-bar time, not with the layout; they stay as the
+// fallback for a view that is not in a window yet.
+- (UIInterfaceOrientation)currentInterfaceOrientation {
+    UIWindowScene *scene = self.window.windowScene;
+    if (scene) {
+        return scene.interfaceOrientation;
+    }
+    return [[UIApplication sharedApplication] statusBarOrientation];
+}
+
+- (void)syncSessionOrientation {
     if (_arSession) {
         // the _cameraBackground will be updated if/when the frame is actually set.
-        _arSession->setOrientation(VROConvert::toCameraOrientation([[UIApplication sharedApplication] statusBarOrientation]));
+        _arSession->setOrientation(VROConvert::toCameraOrientation([self currentInterfaceOrientation]));
     }
+}
+
+- (void)orientationDidChange:(NSNotification *)notification {
+    [self syncSessionOrientation];
+}
+
+// A rotation re-lays the view out with the window already turned, so this is
+// the read that cannot come too early. Also covers the view joining a window
+// that is already in landscape.
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self syncSessionOrientation];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [self syncSessionOrientation];
 }
 
 - (void)applicationWillResignActive:(NSNotification *)notification {

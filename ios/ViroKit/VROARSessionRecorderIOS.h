@@ -69,7 +69,7 @@ public:
      are always in ARKit's own (unrotated) camera-image space, matching what
      a consumer needs to reproject.
      */
-    void recordFrame(ARFrame *frame);
+    void recordFrame(ARFrame *frame, VROCameraOrientation orientation);
 
 private:
 
@@ -84,6 +84,9 @@ private:
     bool _loggedPixelFormatMismatch;
     // What the config asked for; reported in the header line as `video`.
     bool _recordVideo;
+    bool _videoFollowsOrientation;
+    // Clockwise container rotation of video.mp4, fixed at the take's first frame.
+    int _videoRotationDegrees;
     // Video is off — by config (pose-only mode) or after a writer failure;
     // either way session.jsonl keeps recording.
     bool _videoDisabled;
