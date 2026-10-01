@@ -79,12 +79,20 @@ public:
     void setCloudAnchorProvider(VROCloudAnchorProvider provider);
 
     /*
-     Configure the ReactVision backend credentials.
-     Must be called before setCloudAnchorProvider(ReactVision).
-     Reads RVApiKey / RVProjectId from AndroidManifest meta-data if not called.
+     Configure the ReactVision backend credentials, then activate the ReactVision
+     cloud anchor provider. Nothing reads the manifest here: the caller passes what
+     it found, empty strings included. The key and project id may be empty while a
+     VROReactVisionAuth session exists; the geospatial provider still needs both.
      */
     void setReactVisionConfig(const std::string &apiKey, const std::string &projectId,
                               const std::string &endpoint = "");
+
+    /*
+     True when a ReactVision request could authenticate: a VROReactVisionAuth
+     session or the key from setReactVisionConfig(). Checked per request, so a
+     cleared session fails fast instead of sending unauthenticated requests.
+     */
+    bool rvHasCredentials() const;
 
     /*
      Update the cached GPS pose used by getCameraGeospatialPose() when the
@@ -129,6 +137,7 @@ public:
     void resolveCloudAnchor(std::string cloudAnchorId,
                             std::function<void(std::shared_ptr<VROARAnchor> anchor)> onSuccess,
                             std::function<void(std::string error)> onFailure);
+    bool getCloudAnchorStatus(std::string &message, float &progress) override;
 
     std::unique_ptr<VROARFrame> &updateFrame();
     std::unique_ptr<VROARFrame> &getLastFrame();
@@ -217,6 +226,9 @@ public:
 
     // Cloud anchor management
     void rvStartScan() override;
+    void rvCancelOperations() override;
+    std::string rvGetScanStatusJson() override;
+    std::string rvGetScanDiagnosticsJson() override;
     void rvFinishScan(int ttlDays,
         std::function<void(bool, std::string, std::string, std::string)> callback) override;
     void rvGetCloudAnchor(const std::string& anchorId,

@@ -103,6 +103,7 @@ public:
     void resolveCloudAnchor(std::string anchorId,
                             std::function<void(std::shared_ptr<VROARAnchor> anchor)> onSuccess,
                             std::function<void(std::string error)> onFailure);
+    bool getCloudAnchorStatus(std::string &message, float &progress) override;
     
     std::unique_ptr<VROARFrame> &updateFrame();
     std::unique_ptr<VROARFrame> &getLastFrame();
@@ -248,6 +249,9 @@ public:
 
     // Cloud anchor management
     void rvStartScan() override;
+    void rvCancelOperations() override;
+    std::string rvGetScanStatusJson() override;
+    std::string rvGetScanDiagnosticsJson() override;
     void rvFinishScan(int ttlDays,
         std::function<void(bool, std::string, std::string, std::string)> callback) override;
     void rvGetCloudAnchor(const std::string& anchorId,
@@ -347,10 +351,18 @@ private:
     VROCloudAnchorProviderARCore *_cloudAnchorProviderARCore = nil;
 
     /*
-     The ReactVision cloud anchor provider instance.
-     Reads RVApiKey and RVProjectId from Info.plist.
+     The ReactVision cloud anchor provider instance. Created when Info.plist has
+     RVApiKey and RVProjectId or a VROReactVisionAuth session exists.
      */
     VROCloudAnchorProviderReactVision *_cloudAnchorProviderRV = nil;
+
+    /*
+     The ReactVision provider for a request, created here when ReactVision is
+     selected and a key or session now exists, so a sign-in after the scene
+     mounted still gets one. nil with `error` set otherwise, including
+     VROReactVisionAuth::kNoCredentialsError when there is no key and no session.
+     */
+    VROCloudAnchorProviderReactVision *ensureReactVisionProvider(std::string &error);
 
     /*
      The ReactVision geospatial provider instance.

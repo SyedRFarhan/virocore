@@ -1129,6 +1129,19 @@ public class ARScene extends Scene {
     }
 
     /**
+     * Progress of the resolve currently running, as "progress|message", or an
+     * empty string when none is. Poll it: resolving on a phone is multi-frame
+     * SIFT over a 30 second window and there is no push channel for the states
+     * it passes through.
+     */
+    public String getCloudAnchorStatus() {
+        if (mNativeRef == 0) {
+            return "";
+        }
+        return nativeGetCloudAnchorStatus(mNativeRef);
+    }
+
+    /**
      * Resolve the {@link ARAnchor} with the given cloud identifier. If the given anchor is
      * successfully found in the cloud and synchronized with this client, it will be returned in the
      * provided callback. The ARAnchor received will be associated with a new {@link ARNode}, to
@@ -1154,8 +1167,12 @@ public class ARScene extends Scene {
      */
     public void resolveCloudAnchor(String cloudAnchorId, CloudAnchorResolveListener callback) {
         if (mCloudAnchorResolveCallbacks.containsKey(cloudAnchorId)) {
+            // Answered rather than dropped: returning silently leaves the caller's
+            // promise unsettled forever, which looks identical to a resolve that
+            // is still working.
             Log.e("Viro", "Ignoring redundant cloud anchor resolve request: we are already processing anchor ["
                     + cloudAnchorId + "]");
+            callback.onFailure("A resolve for this anchor is already in progress");
             return;
         }
         mCloudAnchorResolveCallbacks.put(cloudAnchorId, callback);
@@ -1501,6 +1518,87 @@ public class ARScene extends Scene {
         if (cb != null) cb.onResult(success, cloudAnchorId, locationTransformCsv, error);
     }
 
+    /** Receives a scan status or diagnostics snapshot, as JSON. */
+    public interface RvScanJsonCallback {
+        void onResult(String json);
+    }
+
+    private Map<String, RvScanJsonCallback> mRvScanJsonCallbacks = new HashMap<>();
+
+    void onRvScanJson(String key, String json) {
+        RvScanJsonCallback cb = mRvScanJsonCallbacks.remove(key);
+        if (cb != null) cb.onResult(json);
+    }
+
+    /**
+     * How the scan in progress is doing, as JSON.
+     *
+     * Cheap enough to poll while scanning: the renderer reads the keyframe buffer's poses and
+     * triangulates nothing. See {@code VROARSession::rvGetScanStatusJson} for the keys.
+     */
+    public void rvGetScanStatus(RvScanJsonCallback callback) {
+        String key = java.util.UUID.randomUUID().toString();
+        mRvScanJsonCallbacks.put(key, callback);
+        nativeRvGetScanStatus(mNativeRef, key);
+    }
+
+    /**
+     * Whether a world mesh exists and how big it is, as JSON.
+     *
+     * Polled rather than pushed: {@code VROARScene} does fire a delegate on every mesh update,
+     * but that call is not forwarded to the bridge on either platform, so nothing reaches the
+     * app. Until it is, this is how a caller learns the mesh is ready to snapshot.
+     */
+    public void rvGetWorldMeshStats(RvScanJsonCallback callback) {
+        String key = java.util.UUID.randomUUID().toString();
+        mRvScanJsonCallbacks.put(key, callback);
+        nativeRvGetWorldMeshStats(mNativeRef, key);
+    }
+
+    /** The numbers behind the last scan-based host, as JSON. */
+    public void rvGetScanDiagnostics(RvScanJsonCallback callback) {
+        String key = java.util.UUID.randomUUID().toString();
+        mRvScanJsonCallbacks.put(key, callback);
+        nativeRvGetScanDiagnostics(mNativeRef, key);
+    }
+
+    /**
+     * CL-H: result of establishing a platform-native shared coordinate frame.
+     * Same shape as {@link RvFinishScanCallback} on purpose — a shared frame and
+     * a hosted scan are interchangeable to everything downstream.
+     */
+    public interface RvSharedFrameCallback {
+        void onResult(boolean success, String frameId, String transformCsv, String error);
+    }
+
+    private Map<String, RvSharedFrameCallback> mRvSharedFrameCallbacks = new HashMap<>();
+
+    void onRvSharedFrameResult(String key, boolean success, String frameId,
+                                String transformCsv, String error) {
+        RvSharedFrameCallback cb = mRvSharedFrameCallbacks.remove(key);
+        if (cb != null) cb.onResult(success, frameId, transformCsv, error);
+    }
+
+    /**
+     * CL-H: establish a shared coordinate frame and publish it to {@code groupId}
+     * for other devices to join. Quest only; other platforms report unsupported
+     * through the callback.
+     *
+     * @param groupId a UUID chosen by the app. Also the co-location room key.
+     */
+    public void rvCreateSharedFrame(String groupId, RvSharedFrameCallback callback) {
+        String key = "rvCreateSharedFrame_" + System.nanoTime();
+        mRvSharedFrameCallbacks.put(key, callback);
+        nativeRvCreateSharedFrame(mNativeRef, key, groupId);
+    }
+
+    /** CL-H: recover a frame another device published to {@code groupId}. */
+    public void rvJoinSharedFrame(String groupId, RvSharedFrameCallback callback) {
+        String key = "rvJoinSharedFrame_" + System.nanoTime();
+        mRvSharedFrameCallbacks.put(key, callback);
+        nativeRvJoinSharedFrame(mNativeRef, key, groupId);
+    }
+
     /**
      * WS-A: begin a room/building-scale scan with its own self-defined location
      * frame, independent of any placed anchor. Resets the native background
@@ -1508,6 +1606,15 @@ public class ARScene extends Scene {
      */
     public void rvStartScan() {
         nativeRvStartScan(mNativeRef);
+    }
+
+    /**
+     * Cancel pending ReactVision cloud anchor hosts and resolves, and close a scan started
+     * with {@link #rvStartScan} without hosting it. Each pending operation reports
+     * {@code ErrorCancelled} to its callback once.
+     */
+    public void rvCancelOperations() {
+        nativeRvCancelOperations(mNativeRef);
     }
 
     /**
@@ -1857,6 +1964,7 @@ public class ARScene extends Scene {
     private native void nativeRemoveARImageTargetDeclarative(long sceneControllerRef, long arImageTargetRef);
     private native void nativeHostCloudAnchor(long sceneControllerRef, String anchorId, int ttlDays);
     private native void nativeResolveCloudAnchor(long sceneControllerRef, String cloudAnchorId);
+    private native String nativeGetCloudAnchorStatus(long sceneControllerRef);
     private native void nativeSetReactVisionConfig(long sceneControllerRef, String apiKey, String projectId, String endpoint);
     private native void nativeSetGeospatialAnchorProvider(long sceneControllerRef, String provider);
     private native float nativeGetAmbientLightIntensity(long sceneControllerRef);
@@ -1912,7 +2020,13 @@ public class ARScene extends Scene {
 
     // Cloud anchor management native methods
     private native void nativeRvStartScan(long sceneControllerRef);
+    private native void nativeRvCancelOperations(long sceneControllerRef);
+    private native void nativeRvGetWorldMeshStats(long sceneControllerRef, String key);
+    private native void nativeRvGetScanStatus(long sceneControllerRef, String key);
+    private native void nativeRvGetScanDiagnostics(long sceneControllerRef, String key);
     private native void nativeRvFinishScan(long sceneControllerRef, String key, int ttlDays);
+    private native void nativeRvCreateSharedFrame(long sceneControllerRef, String key, String groupId);
+    private native void nativeRvJoinSharedFrame(long sceneControllerRef, String key, String groupId);
     private native void nativeRvGetCloudAnchor(long sceneControllerRef, String key, String anchorId);
     private native void nativeRvListCloudAnchors(long sceneControllerRef, String key,
                                                   int limit, int offset);

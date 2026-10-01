@@ -47,6 +47,9 @@
 #include "VROSkeletalAnimation.h"
 #include "VROSkeleton.h"
 #include "VROBoneUBO.h"
+#if VRO_METAL
+#include "VROBoneUBOMetal.h"
+#endif
 #include "VROLog.h"
 #include "VROShaderFactory.h"
 #include "VROShaderModifier.h"
@@ -477,8 +480,15 @@ void VROGLTFLoader::loadGLTFFromResource(std::string gltfManifestFilePath, const
                     }
 
                     // Once the manifest has been parsed, start constructing our Viro 3D Model.
-                    const tinygltf::Model &model = gModel;
-                    VROPlatformDispatchAsyncRenderer([rootNode, model, driver, onFinish] {
+                    // The model is moved into a shared_ptr the lambda shares, not captured by
+                    // value: a by-value capture copied every buffer and image in the file, and
+                    // being const it was copied again into the std::function. On WASM, where
+                    // the dispatch is synchronous, those copies sat beside the original and
+                    // tripled a large GLB's footprint at exactly the moment it peaked.
+                    std::shared_ptr<const tinygltf::Model> modelPtr =
+                        std::make_shared<tinygltf::Model>(std::move(gModel));
+                    VROPlatformDispatchAsyncRenderer([rootNode, modelPtr, driver, onFinish] {
+                        const tinygltf::Model &model = *modelPtr;
                         clearCachedData();
 
                         // Process and cache skinner and skeletal data needed for skeletal animation
@@ -1857,7 +1867,11 @@ bool VROGLTFLoader::processNode(const tinygltf::Model &gModel, std::shared_ptr<V
         skinner->setSkinnerNode(node);
         geom->setSkinner(skinner);
         for (const std::shared_ptr<VROMaterial> &material : geom->getMaterials()) {
+#if VRO_METAL
+            material->addShaderModifier(VROBoneUBOMetal::createSkinningShaderModifier(false));
+#else
             material->addShaderModifier(VROBoneUBO::createSkinningShaderModifier(false));
+#endif
         }
 
         // The bone UBO already encodes world-space vertex positions including all ancestor
@@ -2976,6 +2990,14 @@ std::shared_ptr<VROMaterial> VROGLTFLoader::getMaterial(const tinygltf::Model &g
         vroMat->setLightingModel(VROLightingModel::Constant);
     }
 
+    // doubleSided defaults to false, which is the Back cull mode VROMaterial opens on.
+    // This tinygltf predates the typed Material fields, so every key it does not know
+    // by name lands in additionalValues, a boolean in bool_value.
+    if (gAdditionalMap.find("doubleSided") != gAdditionalMap.end() &&
+        gAdditionalMap["doubleSided"].bool_value) {
+        vroMat->setCullMode(VROCullMode::None);
+    }
+
     vroMat->setName(gMat.name);
     return vroMat;
 }
@@ -3058,13 +3080,13 @@ std::shared_ptr<VROTexture> VROGLTFLoader::getTexture(const tinygltf::Model &gMo
         return VROGLTFLoader::_textureCache[key];
     }
 
-    // Grab the GLTF image data of for this texture.
-    tinygltf::Image gImg = gModel.images[imageIndex];
-    std::string imgName = gImg.name;
+    // Grab the GLTF image data of for this texture. By reference: the encoded
+    // bytes are decoded straight out of the model, never copied first.
+    const tinygltf::Image &gImg = gModel.images[imageIndex];
+    const std::string &imgName = gImg.name;
 
     // Decode the GLTF image data / raw bytes into a VROImage data.
-    std::vector<unsigned char> data = gImg.rawByteVec;
-    std::shared_ptr<VROImage> image = VROPlatformLoadImageWithBufferedData(data, VROTextureInternalFormat::RGBA8);
+    std::shared_ptr<VROImage> image = VROPlatformLoadImageWithBufferedData(gImg.rawByteVec, VROTextureInternalFormat::RGBA8);
     if (image == nullptr){
         perr("Error when parsing texture for image %s.", imgName.c_str());
         return nullptr;

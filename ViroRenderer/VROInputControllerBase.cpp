@@ -35,7 +35,6 @@ VROInputControllerBase::VROInputControllerBase(std::shared_ptr<VRODriver> driver
     _lastDraggedNodePosition = VROVector3f(0,0,0);
     _lastClickedNode = nullptr;
     _lastHoveredNode = nullptr;
-    _lastDraggedNode = nullptr;
     _currentPinchedNode = nullptr;
     _currentRotateNode = nullptr;
     _scene = nullptr;
@@ -81,23 +80,29 @@ void VROInputControllerBase::setProjection(VROMatrix4f projection) {
 }
 
 void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickState clickState) {
-    // Resolve the click against this source's most recent hit result so two
-    // simultaneous pointers don't clobber each other. Falls back to the
-    // legacy `_hitResult` for single-pointer backends.
-    auto hit = getHitResultForSource(source);
+    // Resolve the click against the hit of the ray that carries this source
+    // (a grip shares its hand's aim ray) so two simultaneous pointers don't
+    // clobber each other. Falls back to the legacy `_hitResult` for
+    // single-pointer backends.
+    int ray = rayForSource(source);
+    auto hit = getHitResultForSource(ray);
     if (hit == nullptr) {
         return;
     }
-    bool sourceAware = _hitResultsBySource.count(source) > 0;
+    bool sourceAware = _hitResultsBySource.count(ray) > 0;
+    // Click completion stays per button; hover state belongs to the ray.
     std::shared_ptr<VRONode> &lastClicked = sourceAware
         ? _lastClickedNodesBySource[source]
         : _lastClickedNode;
     std::shared_ptr<VRONode> &lastHovered = sourceAware
-        ? _lastHoveredNodesBySource[source]
+        ? _lastHoveredNodesBySource[ray]
         : _lastHoveredNode;
     HoverPending &pending = sourceAware
-        ? _hoverPendingBySource[source]
+        ? _hoverPendingBySource[ray]
         : _hoverPending;
+    HoverExit &lastExit = sourceAware
+        ? _hoverExitBySource[ray]
+        : _hoverExit;
 
     VROVector3f hitLoc = hit->getLocation();
     std::vector<float> pos = {hitLoc.x, hitLoc.y, hitLoc.z};
@@ -105,73 +110,108 @@ void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickSt
         pos.clear();
     }
 
-    // Hover-hysteresis stickiness: if the user pulled the trigger while the
-    // ray-cast was momentarily jittered off the target — i.e. a hover
-    // pending-exit window is still open and the current hit does not land
-    // on `lastHovered` — re-route the click to `lastHovered`. From the
-    // user's perspective they are still pointing at the last hovered
-    // node; the raycast just blinked off for 1–3 frames. Without this,
-    // the trigger pull resolved against background and JS callers had to
-    // press "dozens of times" to land a single click.
     std::shared_ptr<VRONode> hitNode = hit->getNode();
-    if (lastHovered != nullptr &&
-        hitNode != lastHovered &&
-        pending.candidateNode != nullptr &&
-        pending.startedMillis >= 0 &&
-        (VROTimeCurrentMillis() - pending.startedMillis) < kHoverHysteresisMillis) {
-        hitNode = lastHovered;
-        pos.clear();  // we don't retain the on-target hit position; payload
-                      // shape matches a background hit. Handlers usually
-                      // care about source / clickState, not position.
+    std::shared_ptr<VRONode> focusedNode = getNodeToHandleEvent(VROEventDelegate::EventAction::OnClick, hitNode);
+
+    // Click grace (see kClickGraceMillis). Compares bubbled handler nodes: the
+    // raw hit is a child quad or glyph and differs from the handler even when
+    // the ray is squarely on target. A miss onto a node with no hover handler
+    // (panel body, background) leaves pending.candidateNode null, so that is
+    // deliberately not a condition here.
+    double now = VROTimeCurrentMillis();
+    std::shared_ptr<VRONode> sticky;
+    if (lastHovered != nullptr && pending.startedMillis >= 0 &&
+        (now - pending.startedMillis) < kClickGraceMillis) {
+        sticky = getNodeToHandleEvent(VROEventDelegate::EventAction::OnClick, lastHovered);
+    } else if (focusedNode == nullptr && lastExit.node != nullptr &&
+               (now - lastExit.leftMillis) < kClickGraceMillis) {
+        sticky = getNodeToHandleEvent(VROEventDelegate::EventAction::OnClick, lastExit.node);
+    }
+    bool rerouted = sticky != nullptr && sticky != focusedNode;
+    if (rerouted) {
+        focusedNode = sticky;
+        pos.clear();  // the hit position is off the node; payload shape matches a background hit
     }
 
-    // Notify internal delegates
-    std::shared_ptr<VRONode> focusedNode = getNodeToHandleEvent(VROEventDelegate::EventAction::OnClick, hitNode);
+    // Press capture: ClickUp goes to the node that took this button's
+    // ClickDown; Clicked fires only when the release still resolves there.
+    bool completed = false;
+    if (clickState == VROEventDelegate::ClickUp && lastClicked != nullptr) {
+        completed = (focusedNode == lastClicked);
+        if (!completed) {
+            focusedNode = lastClicked;
+            pos.clear();
+        }
+    }
+
     for (std::shared_ptr<VROEventDelegate> delegate : _delegates) {
         delegate->onClick(source, focusedNode, clickState, pos);
     }
-    if (focusedNode != nullptr) {
+    if (focusedNode != nullptr && focusedNode->getEventDelegate()) {
         focusedNode->getEventDelegate()->onClick(source, focusedNode, clickState, pos);
     }
 
-    /*
-     If we have completed a ClickUp and ClickDown event sequentially for a
-     given Node and source, trigger an onClicked event.
-     */
     if (clickState == VROEventDelegate::ClickUp) {
-        if (hitNode == lastClicked) {
+        if (completed) {
             for (std::shared_ptr<VROEventDelegate> delegate : _delegates){
                 delegate->onClick(source, focusedNode, VROEventDelegate::ClickState::Clicked, pos);
             }
-            if (focusedNode != nullptr && focusedNode->getEventDelegate() && lastClicked != nullptr) {
+            if (focusedNode->getEventDelegate()) {
                 focusedNode->getEventDelegate()->onClick(source, focusedNode,
                                                          VROEventDelegate::ClickState::Clicked,
                                                          pos);
             }
         }
         lastClicked = nullptr;
-        if (_lastDraggedNode != nullptr) {
-            _lastDraggedNode->_dragState = VROEventDelegate::DragState::End;
-            _lastDraggedNode->_draggedNode->setIsBeingDragged(false);
+        // Only the owning ray ends a drag (grip-start / trigger-release on the
+        // same hand still counts); the other hand's release must not drop it,
+        // and ends only its own drag, if it has one.
+        std::shared_ptr<VRODraggedObject> drag = getDraggedObject(ray);
+        if (drag != nullptr) {
+            endDrag(drag->_source);
         }
-        _lastDraggedNode = nullptr;
     } else if (clickState == VROEventDelegate::ClickDown){
-        lastClicked = hitNode;
+        lastClicked = focusedNode;
+
+        // A second button on a ray that is already dragging neither restarts
+        // its drag (the frozen hit would re-seed it with a stale offset) nor
+        // starts a second one. A single-pointer drag blocks every source, as
+        // the single drag slot did.
+        if (getDraggedObject(ray) != nullptr) {
+            return;
+        }
+        // A button with no ray of its own (e.g. a shared BackButton) resolves
+        // against the legacy hit and would start an unowned drag, which every
+        // ray moves. Never let one start alongside another drag.
+        if (!sourceAware && isDragging()) {
+            return;
+        }
 
         // Identify if object is draggable.
         std::shared_ptr<VRONode> draggableNode
                 = getNodeToHandleEvent(VROEventDelegate::EventAction::OnDrag,
-                                       hitNode);
+                                       rerouted ? focusedNode : hitNode);
         
         if (draggableNode == nullptr){
             return;
+        }
+
+        // One node follows one ray: a second hand grabbing a node the first is
+        // already dragging neither steals it nor starts a competing drag. The
+        // same goes for an ancestor or descendant of a dragged node, since both
+        // drags would write the same subtree's world transform every frame.
+        for (const auto &entry : _draggedObjects) {
+            std::shared_ptr<VRONode> other = entry.second->_draggedNode;
+            if (isSameOrAncestor(other, draggableNode) || isSameOrAncestor(draggableNode, other)) {
+                return;
+            }
         }
 
         /*
          Grab and save a reference to the draggedNode that we will be tracking.
          Grab and save the distance of the hit result from the controller.
          Grab and save the hit location from the hit test and original draggedNode position.
-         For each of the above, store them within _lastDraggedNode to be used later
+         For each of the above, store them within the drag's entry to be used later
          within onMove to calculate the new dragged location of the draggedNode
          in reference to the controller's movement.
          */
@@ -179,8 +219,27 @@ void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickSt
         draggedObject->_originalDraggedNodePosition = draggableNode->getWorldPosition();
         draggedObject->_originalDraggedNodeRotation = draggableNode->getWorldRotation();
         draggedObject->_draggedNode = draggableNode;
-        _lastDraggedNode = draggedObject;
-        _lastDraggedNode->_dragState = VROEventDelegate::DragState::Start;
+        // Snapshot this ray's hit now: by the time the owning onMove reaches
+        // processDragging, the shared _hitResult may be the other hand's. A
+        // re-routed click's hit is off the node (possibly the far background),
+        // so anchor that case at the node instead.
+        draggedObject->_originalHitLocation = rerouted ? draggableNode->getWorldPosition()
+                                                       : hit->getLocation();
+        draggedObject->_source = sourceAware ? ray : kUnownedSource;
+        // Seed from the owning ray's own pose; _lastKnown* holds whichever
+        // source moved last this frame. onMove refreshes both before the first
+        // processDragging, so this only matters until then.
+        auto pose = _lastKnownPoseBySource.find(ray);
+        if (sourceAware && pose != _lastKnownPoseBySource.end()) {
+            draggedObject->_position = pose->second.position;
+            draggedObject->_forward = pose->second.forward;
+        } else {
+            draggedObject->_position = _lastKnownPosition;
+            draggedObject->_forward = _lastKnownForward;
+        }
+        draggedObject->_lastNotifiedPosition = _lastDraggedNodePosition;
+        draggedObject->_dragState = VROEventDelegate::DragState::Start;
+        _draggedObjects[draggedObject->_source] = draggedObject;
         draggableNode->setIsBeingDragged(true);
     }
 }
@@ -214,15 +273,20 @@ void VROInputControllerBase::onMove(int source, VROVector3f position, VROQuatern
     _lastKnownRotation = rotation;
     _lastKnownPosition = position;
     _lastKnownForward = forward;
-    if (_hitResult == nullptr) {
+    _lastKnownPoseBySource[source] = { position, forward };
+    // This source's own hit, not the shared one: with one hand dragging, the shared hit
+    // follows the other hand, and fuse and onMove would go to what that hand points at.
+    // Single-pointer backends have no per-source hits and get the shared one as before.
+    std::shared_ptr<VROHitTestResult> hit = getHitResultForSource(source);
+    if (hit == nullptr) {
         return;
     }
 
     // Trigger orientation delegate callbacks within the scene.
-    processOnFuseEvent(source, _hitResult->getNode());
+    processOnFuseEvent(source, hit->getNode());
 
     std::shared_ptr<VRONode> movableNode = getNodeToHandleEvent(VROEventDelegate::EventAction::OnMove,
-                                                                _hitResult->getNode());
+                                                                hit->getNode());
     for (std::shared_ptr<VROEventDelegate> delegate : _delegates) {
         delegate->onMove(source, movableNode, _lastKnownRotation.toEuler(), _lastKnownPosition, _lastKnownForward);
     }
@@ -231,44 +295,111 @@ void VROInputControllerBase::onMove(int source, VROVector3f position, VROQuatern
                                                 _lastKnownPosition, _lastKnownForward);
     }
     
-    // Update draggable objects if needed unless we have a pinch motion.
-    if (_lastDraggedNode != nullptr && ((_currentPinchedNode == nullptr) && (_currentRotateNode == nullptr))) {
-        processDragging(source);
+    // Update draggable objects if needed unless we have a pinch motion. Each
+    // ray moves only the drag it owns, so with two hands tracked each hand's
+    // onMove drives its own node and never the other hand's.
+    if ((_currentPinchedNode == nullptr) && (_currentRotateNode == nullptr)) {
+        std::shared_ptr<VRODraggedObject> drag = getDraggedObject(source);
+        if (drag != nullptr) {
+            drag->_position = position;
+            drag->_forward = forward;
+            processDragging(source);
+        }
+    }
+}
+
+bool VROInputControllerBase::isSameOrAncestor(const std::shared_ptr<VRONode> &ancestor,
+                                              std::shared_ptr<VRONode> node) {
+    while (node != nullptr) {
+        if (node == ancestor) {
+            return true;
+        }
+        node = node->getParentNode();
+    }
+    return false;
+}
+
+std::shared_ptr<VROInputControllerBase::VRODraggedObject>
+VROInputControllerBase::getDraggedObject(int ray) const {
+    auto it = _draggedObjects.find(ray);
+    if (it != _draggedObjects.end()) {
+        return it->second;
+    }
+    // Copied to a local: find() binds a reference, which would odr-use the
+    // static constexpr member, and under C++14 it has no out-of-line definition.
+    const int unowned = kUnownedSource;
+    it = _draggedObjects.find(unowned);
+    if (it != _draggedObjects.end()) {
+        return it->second;
+    }
+    return nullptr;
+}
+
+void VROInputControllerBase::endDrag(int key) {
+    auto it = _draggedObjects.find(key);
+    if (it == _draggedObjects.end()) {
+        return;
+    }
+    std::shared_ptr<VRODraggedObject> drag = it->second;
+    _draggedObjects.erase(it);
+    drag->_dragState = VROEventDelegate::DragState::End;
+    if (drag->_draggedNode != nullptr) {
+        drag->_draggedNode->setIsBeingDragged(false);
+    }
+}
+
+void VROInputControllerBase::endAllDrags() {
+    while (!_draggedObjects.empty()) {
+        endDrag(_draggedObjects.begin()->first);
     }
 }
 
 void VROInputControllerBase::processDragging(int source) {
-    std::shared_ptr<VRONode> draggedNode = _lastDraggedNode->_draggedNode;
+    std::shared_ptr<VRODraggedObject> drag = getDraggedObject(source);
+    if (drag == nullptr) {
+        return;
+    }
+    std::shared_ptr<VRONode> draggedNode = drag->_draggedNode;
+
+    // The node can leave the tree mid-drag: a scene change or a remount detaches it while the
+    // hand is still holding it. Its world transform has no parent to be relative to then
+    // (setWorldTransform dereferenced a null parent on Quest), so the drag ends here.
+    if (draggedNode == nullptr || draggedNode->getParentNode() == nullptr) {
+        endDrag(drag->_source);
+        return;
+    }
 
     // Calculate starting pre-drag properties if needed (hit locations, offsets, etc).
-    if (_lastDraggedNode->_dragState == VROEventDelegate::DragState::Start) {
+    if (drag->_dragState == VROEventDelegate::DragState::Start) {
         if (draggedNode->getDragType() == VRODragType::FixedDistanceOrigin) {
-            _lastDraggedNode->_draggedDistanceFromController = draggedNode->getWorldPosition().distanceAccurate(_lastKnownPosition);
-            _lastDraggedNode->_originalHitLocation = draggedNode->getWorldPosition();
+            drag->_draggedDistanceFromController = draggedNode->getWorldPosition().distanceAccurate(drag->_position);
+            drag->_originalHitLocation = draggedNode->getWorldPosition();
         } else if (draggedNode->getDragType() == VRODragType::FixedToPlane) {
-            _lastDraggedNode->_originalHitLocation = getPlaneIntersect(draggedNode);
+            drag->_originalHitLocation = getPlaneIntersect(draggedNode, drag);
 
-            // Snap object onto the plane if need be.
+            // Snap object onto the plane if need be. This is a tolerance rather
+            // than floorf(x * 100) / 100, which sent every value in [-0.01, 0)
+            // to -0.01, so float noise on a node that is on the plane read as
+            // off it and snapped the node to the aim point.
             VROVector3f p = draggedNode->getDragPlanePoint();
             VROVector3f n = draggedNode->getDragPlaneNormal();
             VROVector3f c = draggedNode->getWorldPosition();
-            float isOnPlane = (n.x * (c.x - p.x)) + (n.y * (c.y - p.y)) + (n.z * (c.z -p.z));
-            isOnPlane = floorf(isOnPlane * 100) / 100;
-            if (isOnPlane != 0.0){
-                _lastDraggedNode->_originalDraggedNodePosition = _lastDraggedNode->_originalHitLocation;
+            float distanceFromPlane = (n.x * (c.x - p.x)) + (n.y * (c.y - p.y)) + (n.z * (c.z - p.z));
+            if (fabs(distanceFromPlane) > ON_PLANE_DISTANCE_THRESHOLD){
+                drag->_originalDraggedNodePosition = drag->_originalHitLocation;
             }
         } else {
-            _lastDraggedNode->_draggedDistanceFromController = _hitResult->getLocation().distanceAccurate(_lastKnownPosition);
-            _lastDraggedNode->_originalHitLocation = _hitResult->getLocation();
+            // _originalHitLocation was snapshotted from the owning ray at ClickDown.
+            drag->_draggedDistanceFromController = drag->_originalHitLocation.distanceAccurate(drag->_position);
         }
 
         // Grab the forwardOffset (delta from the controller's forward in reference to the user).
-        _lastDraggedNode->_forwardOffset = getDragForwardOffset();
-        _lastDraggedNode->_dragState = VROEventDelegate::DragState::Dragging;
+        drag->_forwardOffset = getDragForwardOffset();
+        drag->_dragState = VROEventDelegate::DragState::Dragging;
     }
 
     // Only calculate drag-to node positions for nodes in dragging states.
-    if (_lastDraggedNode->_dragState != VROEventDelegate::DragState::Dragging) {
+    if (drag->_dragState != VROEventDelegate::DragState::Dragging) {
         return;
     }
 
@@ -278,27 +409,28 @@ void VROInputControllerBase::processDragging(int source) {
     VROVector3f draggedToPosition;
     switch(draggedNode->getDragType()) {
         case VRODragType::FixedToPlane:
-            draggedToPosition = getDragPositionFixedToPlane();
+            draggedToPosition = getDragPositionFixedToPlane(drag);
             break;
         case VRODragType::FixedToWorld: // this is only supported in AR, so default to FixedDistance here
         case VRODragType::FixedDistance:
         case VRODragType::FixedDistanceOrigin:
-            draggedToPosition = getDragPositionFixedDistance();
+            draggedToPosition = getDragPositionFixedDistance(drag);
             break;
     }
 
-    draggedNode->setWorldTransform(draggedToPosition, _lastDraggedNode->_originalDraggedNodeRotation);
+    draggedNode->setWorldTransform(draggedToPosition, drag->_originalDraggedNodeRotation);
 
     /*
      To avoid spamming the JNI / JS bridge, throttle the notification
      of onDrag delegates to a certain degree of accuracy.
      */
-    float distance = draggedToPosition.distance(_lastDraggedNodePosition);
+    float distance = draggedToPosition.distance(drag->_lastNotifiedPosition);
     if (distance < ON_DRAG_DISTANCE_THRESHOLD) {
         return;
     }
 
     // Update last known dragged position and notify delegates
+    drag->_lastNotifiedPosition = draggedToPosition;
     _lastDraggedNodePosition = draggedToPosition;
     if (draggedNode != nullptr && draggedNode->getEventDelegate()) {
         draggedNode->getEventDelegate()->onDrag(source, draggedNode, draggedToPosition);
@@ -308,75 +440,97 @@ void VROInputControllerBase::processDragging(int source) {
     }
 }
 
-VROVector3f VROInputControllerBase::getDragPositionFixedDistance() {
+VROVector3f VROInputControllerBase::getDragPositionFixedDistance(const std::shared_ptr<VRODraggedObject> &drag) {
     // This is the forward plus the offset from the camera to the controller
-    VROVector3f adjustedForward = _lastKnownForward + _lastDraggedNode->_forwardOffset;
+    VROVector3f adjustedForward = drag->_forward + drag->_forwardOffset;
 
-    // camera position + adjustedForward scaled by the distanceFromController (to maintain fixed distance)
-    VROVector3f dragPositionWorld = _lastKnownPosition + (adjustedForward * _lastDraggedNode->_draggedDistanceFromController);
+    // controller position + adjustedForward scaled by the distanceFromController (to maintain fixed distance)
+    VROVector3f dragPositionWorld = drag->_position + (adjustedForward * drag->_draggedDistanceFromController);
 
     // The offset is the new drag location minus the original HitTest location
-    VROVector3f draggedOffset = dragPositionWorld - _lastDraggedNode->_originalHitLocation;
+    VROVector3f draggedOffset = dragPositionWorld - drag->_originalHitLocation;
 
     // Finally, the position returned is the "starting" position of the dragged object + the offset.
-    return _lastDraggedNode->_originalDraggedNodePosition + draggedOffset;
+    return drag->_originalDraggedNodePosition + draggedOffset;
 }
 
-VROVector3f VROInputControllerBase::getPlaneIntersect(std::shared_ptr<VRONode> node) {
+VROVector3f VROInputControllerBase::getPlaneIntersect(std::shared_ptr<VRONode> node,
+                                                      const std::shared_ptr<VRODraggedObject> &drag) {
     // get the information from the node (set by the dev)
     VROVector3f planePoint = node->getDragPlanePoint();
     VROVector3f planeNormal = node->getDragPlaneNormal();
     float maxDistance = node->getDragMaxDistance();
 
-    // if the plane info hasn't been set, then just return the current position.
+    // if the plane info hasn't been set, then just leave the node where it is.
+    // Every exit from this function is applied by the caller as a world
+    // transform, so it has to be a world position: getPosition() is the offset
+    // inside the parent, which for an anchored node moved it by the anchor's
+    // own translation.
     if (planeNormal.isZero()) { // we don't check if planePoint is zero because that's a "valid" point
-        return node->getPosition();
+        return node->getWorldPosition();
     }
 
     // Find the intersection between the plane and the controller forward
     VROVector3f intersectionPoint;
-    bool success = _lastKnownForward.rayIntersectPlane(planePoint, planeNormal,
-                                                       _lastKnownPosition, &intersectionPoint);
+    bool success = drag->_forward.rayIntersectPlane(planePoint, planeNormal,
+                                                       drag->_position, &intersectionPoint);
 
     // if there wasn't an intersection point OR the intersectionPoint was too far from the controller's
     // position, then we want to compute the plane position at maxDistance from the controller's
     // position along the controller's forward. (this is the circle you get b/t intersection of a
     // sphere and a plane).
-    if (!success || intersectionPoint.distance(_lastKnownPosition) > maxDistance) {
+    if (!success || intersectionPoint.distance(drag->_position) > maxDistance) {
 
         // first, project the controller's position onto the plane
         VROVector3f controllerProj;
-        success = _lastKnownPosition.projectOnPlane(planePoint, planeNormal, &controllerProj);
+        success = drag->_position.projectOnPlane(planePoint, planeNormal, &controllerProj);
         if (!success) {
-            return node->getPosition();
+            return node->getWorldPosition();
         }
 
         // second, project the controller's position + forward onto the plane
         VROVector3f forwardProj;
-        success = _lastKnownPosition.add(_lastKnownForward).projectOnPlane(planePoint, planeNormal, &forwardProj);
+        success = drag->_position.add(drag->_forward).projectOnPlane(planePoint, planeNormal, &forwardProj);
         if (!success) {
-            return node->getPosition();
+            return node->getWorldPosition();
+        }
+
+        // A sphere of radius maxDistance around the controller only reaches the
+        // plane while the controller is inside that distance of it. Further out
+        // the two constraints share no point and the root below is of a negative
+        // number, and a NaN reaches the caller as a world transform and takes the
+        // node off screen. distanceAccurate because distance() returns NaN for
+        // two identical points, which is a controller sitting on the plane.
+        float distanceToPlane = drag->_position.distanceAccurate(controllerProj);
+        if (distanceToPlane > maxDistance) {
+            return node->getWorldPosition();
         }
 
         // find the length of the 3rd side of the right handed triangle formed by the controller's
         // position, it's projected point, and the position on the plane "maxDistance" from the controller
-        float length = sqrtf(powf(maxDistance, 2) - (powf(_lastKnownPosition.distance(controllerProj), 2)));
+        float length = sqrtf(powf(maxDistance, 2) - powf(distanceToPlane, 2));
 
-        // finally, calculate the intersection point b/t the plane and sphere along the user's forward
-        intersectionPoint = controllerProj.add(forwardProj.subtract(controllerProj).normalize().scale(length));
+        // finally, calculate the intersection point b/t the plane and sphere along the user's forward.
+        // Aiming straight away from the plane leaves no in-plane direction and
+        // normalize() would divide by sqrtf(0).
+        VROVector3f inPlaneAim = forwardProj.subtract(controllerProj);
+        if (inPlaneAim.magnitude() < MIN_DRAG_AIM_IN_PLANE) {
+            return node->getWorldPosition();
+        }
+        intersectionPoint = controllerProj.add(inPlaneAim.normalize().scale(length));
     }
 
     return intersectionPoint;
 }
 
-VROVector3f VROInputControllerBase::getDragPositionFixedToPlane() {
+VROVector3f VROInputControllerBase::getDragPositionFixedToPlane(const std::shared_ptr<VRODraggedObject> &drag) {
     // The offset is the intersectionPoint minus the original HitTest location
-    std::shared_ptr<VRONode> node = _lastDraggedNode->_draggedNode;
-    VROVector3f draggedOffset = getPlaneIntersect(node) - _lastDraggedNode->_originalHitLocation;
+    std::shared_ptr<VRONode> node = drag->_draggedNode;
+    VROVector3f draggedOffset = getPlaneIntersect(node, drag) - drag->_originalHitLocation;
 
     // Finally, the position returned is the "starting" position of the dragged object + the offset.
     // This positions the dragged node relative to its parent.
-    return _lastDraggedNode->_originalDraggedNodePosition + draggedOffset;
+    return drag->_originalDraggedNodePosition + draggedOffset;
 }
 
 void VROInputControllerBase::onPinch(int source, float scaleFactor, VROEventDelegate::PinchState pinchState) {
@@ -426,7 +580,8 @@ void VROInputControllerBase::onRotate(int source, float rotationRadians, VROEven
 }
 
 void VROInputControllerBase::updateHitNode(const VROCamera &camera, VROVector3f origin, VROVector3f ray) {
-    if (_scene == nullptr || _lastDraggedNode != nullptr) {
+    // Single-pointer path: any drag freezes the hit, as it always has.
+    if (_scene == nullptr || isDragging()) {
         return;
     }
 
@@ -435,20 +590,28 @@ void VROInputControllerBase::updateHitNode(const VROCamera &camera, VROVector3f 
 }
 
 void VROInputControllerBase::updateHitNode(int source, const VROCamera &camera,
-                                           VROVector3f origin, VROVector3f ray) {
-    if (_scene == nullptr || _lastDraggedNode != nullptr) {
+                                           VROVector3f origin, VROVector3f ray,
+                                           bool mirrorToLegacy) {
+    // Only the dragging ray's hit freezes (it anchors that drag and must not
+    // re-seed it); another hand keeps hit-testing so it can hover, click and
+    // start a drag of its own.
+    if (_scene == nullptr || getDraggedObject(source) != nullptr) {
         return;
     }
     auto hit = std::make_shared<VROHitTestResult>(hitTest(camera, origin, ray, true));
     _hitResultsBySource[source] = hit;
     // Mirror to the legacy single-source slot so subsystems that don't carry
-    // a source ID (drag, fuse, pinch, rotate) keep functioning.
-    _hitResult = hit;
+    // a source ID (fuse, pinch, rotate) keep functioning. A passive source that
+    // runs every frame (head gaze) opts out, or it would take that slot from
+    // the pointer the user is actually aiming.
+    if (mirrorToLegacy) {
+        _hitResult = hit;
+    }
 }
 
 std::shared_ptr<VROHitTestResult>
 VROInputControllerBase::getHitResultForSource(int source) const {
-    auto it = _hitResultsBySource.find(source);
+    auto it = _hitResultsBySource.find(rayForSource(source));
     if (it != _hitResultsBySource.end() && it->second) {
         return it->second;
     }
@@ -519,6 +682,9 @@ void VROInputControllerBase::processGazeEvent(int source) {
     HoverPending &pending = sourceAware
         ? _hoverPendingBySource[source]
         : _hoverPending;
+    HoverExit &lastExit = sourceAware
+        ? _hoverExitBySource[source]
+        : _hoverExit;
 
     std::shared_ptr<VRONode> newNode = getNodeToHandleEvent(VROEventDelegate::EventAction::OnHover,
                                                                 hit->getNode());
@@ -578,6 +744,8 @@ void VROInputControllerBase::processGazeEvent(int source) {
     if (lastHovered && lastHovered->getEventDelegate()) {
         lastHovered->getEventDelegate()->onHover(source, lastHovered, false, pos);
     }
+    lastExit.node = lastHovered;
+    lastExit.leftMillis = pending.startedMillis;
     lastHovered = newNode;
     pending = HoverPending{};
 }

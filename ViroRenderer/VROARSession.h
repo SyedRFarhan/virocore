@@ -348,6 +348,19 @@ public:
     virtual void resolveCloudAnchor(std::string cloudAnchorId,
                                     std::function<void(std::shared_ptr<VROARAnchor> anchor)> onSuccess,
                                     std::function<void(std::string error)> onFailure) = 0;
+
+    /*
+     Progress of the resolve currently running. Returns false when none is,
+     which is also the answer from any session with no ReactVision provider.
+
+     Worth having because resolving on a phone is multi-frame SIFT over a 30
+     second window: between issuing the resolve and its callback a caller
+     otherwise has nothing at all to show, and cannot tell "the anchor has never
+     been seen" from "seen once, holding for a second match".
+     */
+    virtual bool getCloudAnchorStatus(std::string &message, float &progress) {
+        return false;
+    }
     
     /*
      Invoke each rendering frame. Updates the AR session with the latest
@@ -659,6 +672,44 @@ public:
     virtual void rvStartScan() {
         // Default implementation does nothing
     }
+
+    /**
+     * Cancel the ReactVision provider's pending hosts and resolves, and close an open scan
+     * window without hosting it. Each pending operation reports `ErrorCancelled` once; work
+     * already running stops at its next checkpoint. An upload already in flight can still
+     * leave an anchor behind, which expires with its TTL.
+     */
+    virtual void rvCancelOperations() {
+        // Default implementation does nothing
+    }
+
+    /**
+     * How the scan in progress is doing, as JSON.
+     *
+     * JSON rather than a struct because this crosses to Java and Objective-C and on to
+     * JavaScript, and every layer in between would otherwise need the same shape written out
+     * again. The keys are: scanning, keyframes, viewpointPairs, cameraSpreadMeters,
+     * minKeyframes, minViewpointPairs, minSpreadMeters, meetsKeyframes, meetsViewpointPairs,
+     * meetsSpread, triangulatedPoints, minTriangulatedPoints (the hosting floor, 300) — plus
+     * `available`, false when no provider is configured.
+     *
+     * Cheap enough to poll: it reads the keyframe buffer's poses, and never triangulates on the
+     * calling thread. triangulatedPoints is the last background count, so it trails the scan
+     * and is 0 until the first count finishes; compare it to minTriangulatedPoints.
+     */
+    virtual std::string rvGetScanStatusJson() {
+        return "{\"available\":false}";
+    }
+
+    /**
+     * The numbers behind the last scan-based host, as JSON.
+     *
+     * Keys: valid, keyframes, triangulatedPoints, viewpointPairs, spreadMeters, minPoints,
+     * minViewpointPairs, minSpreadMeters. `valid` is false until a scan has finished or failed.
+     */
+    virtual std::string rvGetScanDiagnosticsJson() {
+        return "{\"valid\":false}";
+    }
     // WS-C: locationTransform is the 16 values of the VROMatrix4f used to host
     // this scan, comma-separated, column-major (VROMatrix4f::getArray() order).
     // Pass it straight through to rvSnapshotWorldMeshToFile() if attaching a
@@ -667,6 +718,40 @@ public:
         int ttlDays,
         std::function<void(bool success, std::string cloudAnchorId,
                             std::string locationTransformCsv, std::string error)> callback) {
+        if (callback) callback(false, "", "", "Not supported");
+    }
+
+    // ========================================================================
+    // Shared coordinate frame — platform-native co-location (CL-H / CL-I)
+    //
+    // Distinct from cloud anchors on purpose. A cloud anchor is relocalised from
+    // camera imagery; these frames come from the platform's own co-location
+    // primitive (Meta shared spatial anchors, ARKit shared coordinate spaces),
+    // which is what makes them viable on headsets that give no camera access.
+    //
+    // Both take an app-chosen group id, which is also the room key for the
+    // co-location channel: same group, same room, same frame.
+    //
+    // The callback's transform is 16 comma-separated floats, column-major
+    // (VROMatrix4f::getArray() order) — the same encoding resolveCloudAnchor()
+    // hands back, so consumers treat the two identically.
+
+    /* True when this session can establish a platform-native shared frame. */
+    virtual bool rvSupportsSharedFrame() { return false; }
+
+    /* Establish a frame and publish it to `groupId` for others to join. */
+    virtual void rvCreateSharedFrame(
+        std::string groupId,
+        std::function<void(bool success, std::string frameId,
+                            std::string transformCsv, std::string error)> callback) {
+        if (callback) callback(false, "", "", "Not supported");
+    }
+
+    /* Recover a frame previously published to `groupId` by another device. */
+    virtual void rvJoinSharedFrame(
+        std::string groupId,
+        std::function<void(bool success, std::string frameId,
+                            std::string transformCsv, std::string error)> callback) {
         if (callback) callback(false, "", "", "Not supported");
     }
 

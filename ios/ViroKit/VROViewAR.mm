@@ -403,7 +403,7 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     [self addGestureRecognizer:rotateGesture];
 
     UIPinchGestureRecognizer *pinchGesture = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(handlePinch:)];
-    [rotateGesture setDelegate:self];
+    [pinchGesture setDelegate:self];
     [self addGestureRecognizer:pinchGesture];
 
     /*
@@ -432,6 +432,9 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 }
 
 - (void)handleRotate:(UIRotationGestureRecognizer *)recognizer {
+    if (!_inputController) {
+        return;
+    }
     // locationInView was `recognizer.self` but if view is created after app initialization, then it location x and y is 0
     CGPoint location = [recognizer locationInView:nil];
     VROVector3f viewportTouchPos = VROVector3f(location.x * self.contentScaleFactor, location.y * self.contentScaleFactor);
@@ -447,6 +450,9 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 }
 
 - (void)handlePinch:(UIPinchGestureRecognizer *)recognizer {
+    if (!_inputController) {
+        return;
+    }
     // locationInView was `recognizer.self` but if view is created after app initialization, then it location x and y is 0
     CGPoint location = [recognizer locationInView:nil];
     VROVector3f viewportTouchPos = VROVector3f(location.x * self.contentScaleFactor, location.y * self.contentScaleFactor);
@@ -461,6 +467,9 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 }
 
 - (void)handleLongPress:(UIPanGestureRecognizer *)recognizer {
+    if (!_inputController) {
+        return;
+    }
     // locationInView was `recognizer.self` but if view is created after app initialization, then it location x and y is 0
     CGPoint location = [recognizer locationInView:nil];
     
@@ -476,6 +485,9 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 }
 
 - (void)handleTap:(UITapGestureRecognizer *)recognizer {
+    if (!_inputController) {
+        return;
+    }
     // locationInView was `recognizer.self` but if view is created after app initialization, then it location x and y is 0
     CGPoint location = [recognizer locationInView:nil];
     
@@ -508,6 +520,16 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 }
 
 - (void)deleteGL {
+    // Everything below deletes GL objects, and GL deletes act on whatever context is current.
+    // When a navigator is remounted, the new view has already made its own context current by
+    // the time this one is torn down, so without the switch these deletes freed the new view's
+    // textures and buffers that share a name (glyph atlases first: the text came back garbled).
+    EAGLContext *previousContext = [EAGLContext currentContext];
+    BOOL switchContext = self.context != nil && previousContext != self.context;
+    if (switchContext) {
+        [EAGLContext setCurrentContext:self.context];
+    }
+
     // Stop receiving UIApplication lifecycle notifications as soon as teardown begins.
     // Otherwise a background/foreground transition after the AR scene is navigated away
     // (but before this view is fully deallocated) delivers applicationWillResignActive: to
@@ -516,8 +538,19 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     // removes observers; removeObserver:self is idempotent so the double-remove is safe.
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 
-    // Clean up view recorder first
+    // Likewise stop delivering gesture actions. The recognizers added in initRenderer target
+    // self and every handler dereferences _inputController, which is reset below. A gesture
+    // still in flight when the view is torn down (a pan cancelled by the removal, a tap that
+    // lands during the same run loop) would otherwise call into a null controller:
+    // EXC_BAD_ACCESS in handleLongPress: / VROInputControllerAR::onScreenTouchDown.
+    for (UIGestureRecognizer *recognizer in [self.gestureRecognizers copy]) {
+        [self removeGestureRecognizer:recognizer];
+    }
+
+    // Clean up view recorder first. Release it too: it holds the renderer and driver, and
+    // anything left to .cxx_destruct is deleted after the context is restored below.
     [self.viewRecorder deleteGL];
+    self.viewRecorder = nil;
 
     // Reset shader modifiers to release GPU shader resources
     _depthDebugModifier.reset();
@@ -565,6 +598,10 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     // Reset driver LAST as other objects may have dependencies on it
     // The driver holds the OpenGL context state, texture caches, and GPU resources
     _driver.reset();
+
+    if (switchContext) {
+        [EAGLContext setCurrentContext:previousContext];
+    }
 }
 
 - (void)setPaused:(BOOL)paused {
@@ -869,16 +906,33 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 
 #pragma mark - Settings and Notifications
 
-// The interface orientation of the window this view is in. The status-bar
-// APIs this file used are deprecated since iOS 13, know nothing of scenes,
-// and fire at status-bar time, not with the layout; they stay as the
-// fallback for a view that is not in a window yet.
+/*
+ The interface orientation, read from this view's own window scene.
+
+ UIApplication.statusBarOrientation is deprecated and, in a scene-based app,
+ returns UIInterfaceOrientationUnknown. VROConvert::toCameraOrientation maps
+ anything it does not recognise to PortraitUpsideDown, so reading it there
+ renders the entire AR view, camera and content alike, 180 degrees out.
+
+ self.window is nil while the view is still being assembled, so fall back to the
+ first foreground-active window scene, and to Portrait if there is not one yet;
+ orientationDidChange corrects it as soon as there is.
+ */
 - (UIInterfaceOrientation)currentInterfaceOrientation {
-    UIWindowScene *scene = self.window.windowScene;
-    if (scene) {
-        return scene.interfaceOrientation;
+    UIWindowScene *windowScene = self.window.windowScene;
+    if (windowScene == nil) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]] &&
+                scene.activationState == UISceneActivationStateForegroundActive) {
+                windowScene = (UIWindowScene *)scene;
+                break;
+            }
+        }
     }
-    return [[UIApplication sharedApplication] statusBarOrientation];
+    if (windowScene != nil && windowScene.interfaceOrientation != UIInterfaceOrientationUnknown) {
+        return windowScene.interfaceOrientation;
+    }
+    return UIInterfaceOrientationPortrait;
 }
 
 - (void)syncSessionOrientation {
@@ -1040,10 +1094,17 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 }
 
 - (NSString *)getHeadset {
+    // nil after deleteGL, which resets the controller; a late call from JS must not crash.
+    if (!_inputController) {
+        return nil;
+    }
     return [NSString stringWithUTF8String:_inputController->getHeadset().c_str()];
 }
 
 - (NSString *)getController {
+    if (!_inputController) {
+        return nil;
+    }
     return [NSString stringWithUTF8String:_inputController->getController().c_str()];
 }
 

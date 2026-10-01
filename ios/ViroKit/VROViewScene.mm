@@ -161,7 +161,7 @@ static VROVector3f const kZeroVector = VROVector3f();
     [self addGestureRecognizer:rotateGesture];
 
     UIPinchGestureRecognizer *pinchGesture = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(handlePinch:)];
-    [rotateGesture setDelegate:self];
+    [pinchGesture setDelegate:self];
     [self addGestureRecognizer:pinchGesture];
 
     /*
@@ -257,12 +257,38 @@ static VROVector3f const kZeroVector = VROVector3f();
     if (_displayLink) {
         [_displayLink invalidate];
     }
+
+    // Release the GL-owning members here, in this view's context, instead of leaving them to
+    // .cxx_destruct: by then another view's context may be current, and GL deletes act on the
+    // current context (see VROViewAR's deleteGL).
+    EAGLContext *previousContext = [EAGLContext currentContext];
+    BOOL switchContext = self.context != nil && previousContext != self.context;
+    if (switchContext) {
+        [EAGLContext setCurrentContext:self.context];
+    }
+    self.viewRecorder = nil;
+    _sceneController.reset();
+    _inputController.reset();
+    _renderDelegateWrapper.reset();
+    _renderer.reset();
+    _driver.reset();
+    if (switchContext) {
+        [EAGLContext setCurrentContext:previousContext];
+    }
 }
 
 - (void)deleteGL {
+    EAGLContext *previousContext = [EAGLContext currentContext];
+    BOOL switchContext = self.context != nil && previousContext != self.context;
+    if (switchContext) {
+        [EAGLContext setCurrentContext:self.context];
+    }
     [self.viewRecorder deleteGL];
     if (_sceneController) {
         _sceneController->getScene()->getRootNode()->deleteGL();
+    }
+    if (switchContext) {
+        [EAGLContext setCurrentContext:previousContext];
     }
 }
 
@@ -434,7 +460,10 @@ static VROVector3f const kZeroVector = VROVector3f();
     }
     
     VROFieldOfView fov = _renderer->computeUserFieldOfView(viewport.getWidth(), viewport.getHeight());
-    VROMatrix4f projection = fov.toPerspectiveProjection(kZNear, _renderer->getFarClippingPlane());
+    // Not fov.toPerspectiveProjection: the active camera decides. prepareFrame still wants the
+    // field of view for everything else that reads it, so both are computed.
+    VROMatrix4f projection = _renderer->computeProjection(viewport.getWidth(), viewport.getHeight(),
+                                                         kZNear, _renderer->getFarClippingPlane());
     
     _renderer->prepareFrame(_frame, viewport, fov, VROMatrix4f::identity(), projection, _driver);
     _renderer->renderEye(VROEyeType::Monocular, _renderer->getLookAtMatrix(), projection, viewport, _driver);

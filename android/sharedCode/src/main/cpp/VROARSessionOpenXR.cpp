@@ -7,7 +7,9 @@
 #include "VROARSessionOpenXR.h"
 
 #include <android/log.h>
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <set>
@@ -195,6 +197,16 @@ bool VROARSessionOpenXR::initSceneDetection(XrInstance instance, XrSession sessi
     }
     _sceneAvailable = true;
     ALOGV("XR_FB_scene initialised (room model from Space Setup)");
+
+    // Shared coordinate frames (CL-H) ride on the same extension family. Loaded
+    // best-effort and separately from `ok`: a runtime without group sharing must
+    // still get the room model, which is the thing most Quest apps actually use.
+    bool sharing = true;
+    sharing &= loadFn("xrCreateSpatialAnchorFB", (void **)&_pfnCreateSpatialAnchor);
+    sharing &= loadFn("xrShareSpacesMETA",       (void **)&_pfnShareSpaces);
+    _sharingAvailable = sharing;
+    ALOGV("shared coordinate frames: %s", sharing ? "available" : "unavailable");
+
     return true;
 }
 
@@ -457,6 +469,93 @@ void VROARSessionOpenXR::updateAnchor(std::shared_ptr<VROARAnchor> anchor) {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
+// Hit testing — software ray vs. the planes we already track
+// ──────────────────────────────────────────────────────────────────────────────
+
+std::vector<std::shared_ptr<VROARHitTestResult>>
+VROARSessionOpenXR::performARHitTest(VROVector3f rayOrigin, VROVector3f rayDirection) const {
+    std::vector<std::shared_ptr<VROARHitTestResult>> results;
+
+    // rayIntersectPlane() requires a normalized direction, and normalizing also
+    // makes the intersection distance come out in metres.
+    static const float kMinRayLength = 1e-6f;
+    if (rayDirection.magnitude() < kMinRayLength) {
+        return results;
+    }
+    const VROVector3f dir = rayDirection.normalize();
+
+    auto testPlane = [&](const std::shared_ptr<VROARPlaneAnchor> &plane) {
+        if (!plane) {
+            return;
+        }
+        const VROMatrix4f transform = plane->getTransform();
+        const float *m = transform.getArray();
+
+        // Plane-local +Y is the surface normal: populatePlaneAnchor() rotates the
+        // OpenXR pose by planeAxisCorrection(), which lays the plane in local XZ.
+        // The matrix is column-major, so m[4..6] is that Y basis vector.
+        const VROVector3f normal       = VROVector3f(m[4], m[5], m[6]).normalize();
+        const VROVector3f pointOnPlane = transform.extractTranslation();
+
+        VROVector3f hit;
+        if (!dir.rayIntersectPlane(pointOnPlane, normal, rayOrigin, &hit)) {
+            return;  // exactly parallel to the surface, or the plane is behind us
+        }
+
+        // Bound the hit to the plane's extent, measured about its centre. The room
+        // model reports a centre offset from the pose origin (see the bbox handling
+        // in buildPlaneFromSpace), so testing about the origin would accept hits
+        // hanging off the end of a desk or past the edge of a wall.
+        const VROVector3f local  = transform.invert().multiply(hit);
+        const VROVector3f centre = plane->getCenter();
+        const VROVector3f extent = plane->getExtent();
+        if (std::fabs(local.x - centre.x) > extent.x * 0.5f ||
+            std::fabs(local.z - centre.z) > extent.z * 0.5f) {
+            return;
+        }
+
+        // The world transform carries the plane's orientation with its position
+        // replaced by the hit point. Callers place content with this, so dropping
+        // the rotation would leave everything axis-aligned on a slanted surface.
+        float world[16];
+        memcpy(world, m, sizeof(world));
+        world[12] = hit.x;
+        world[13] = hit.y;
+        world[14] = hit.z;
+
+        // The local transform is that same point in the anchor's own space, which
+        // is what VROARHitTestResult documents getLocalTransform() to return.
+        const float localMtx[16] = { 1, 0, 0, 0,
+                                     0, 1, 0, 0,
+                                     0, 0, 1, 0,
+                                     local.x, local.y, local.z, 1 };
+
+        results.push_back(std::make_shared<VROARHitTestResult>(
+                VROARHitTestResultType::ExistingPlaneUsingExtent,
+                plane,
+                (hit - rayOrigin).magnitude(),
+                VROMatrix4f(world),
+                VROMatrix4f(localMtx)));
+    };
+
+    // Both sources: initPlaneDetection() and initSceneDetection() are independent
+    // and a runtime may expose either or both.
+    for (const auto &entry : _planes) {
+        testPlane(entry.second);
+    }
+    for (const auto &entry : _scenePlanes) {
+        testPlane(entry.second);
+    }
+
+    std::sort(results.begin(), results.end(),
+              [](const std::shared_ptr<VROARHitTestResult> &a,
+                 const std::shared_ptr<VROARHitTestResult> &b) {
+                  return a->getDistance() < b->getDistance();
+              });
+    return results;
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
 // XR_FB_scene — Meta room model (Space Setup) → plane anchors
 // ──────────────────────────────────────────────────────────────────────────────
 
@@ -492,11 +591,27 @@ void VROARSessionOpenXR::onSpatialEvent(const XrEventDataBuffer &event) {
     switch (event.type) {
         case XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB: {
             auto *ev = reinterpret_cast<const XrEventDataSpaceQueryResultsAvailableFB *>(&event);
-            processSceneQueryResults(ev->requestId);
+            // Both the room-model query and the shared-frame group query land
+            // here; the request id is what tells them apart.
+            if (_sharedFrame.phase == SharedFrameOp::Phase::Querying &&
+                ev->requestId == _sharedFrame.requestId) {
+                processSharedFrameQueryResults(ev->requestId);
+            } else {
+                processSceneQueryResults(ev->requestId);
+            }
             break;
         }
         case XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB: {
             auto *ev = reinterpret_cast<const XrEventDataSpaceQueryCompleteFB *>(&event);
+            if (_sharedFrame.phase == SharedFrameOp::Phase::Querying &&
+                ev->requestId == _sharedFrame.requestId) {
+                // Completing while still in Querying means the results event
+                // never produced a space — nobody has shared to this group yet.
+                finishSharedFrame(false, XR_FAILED(ev->result)
+                    ? "group query failed: " + std::to_string((int)ev->result)
+                    : "no shared frame published to this group yet");
+                break;
+            }
             if (XR_FAILED(ev->result)) {
                 ALOGW("space query completed with error: %d", (int)ev->result);
             }
@@ -504,12 +619,101 @@ void VROARSessionOpenXR::onSpatialEvent(const XrEventDataBuffer &event) {
             break;
         }
         case XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB: {
+            auto *ev = reinterpret_cast<const XrEventDataSpaceSetStatusCompleteFB *>(&event);
+
+            // Shared-frame path owns this event while an operation is running on
+            // the space it names; the scene path re-arms for everything else.
+            if (_sharedFrame.phase == SharedFrameOp::Phase::EnablingComponents &&
+                ev->space == _sharedFrame.space) {
+                if (XR_FAILED(ev->result)) {
+                    finishSharedFrame(false, "enabling anchor component failed: " +
+                                              std::to_string((int)ev->result));
+                    break;
+                }
+                if (--_sharedFrame.pendingComponents > 0) break;
+
+                if (_sharedFrame.joining) {
+                    locateAndReportSharedFrame();
+                } else {
+                    XrShareSpacesRecipientGroupsMETA recipients{
+                        (XrStructureType)XR_TYPE_SHARE_SPACES_RECIPIENT_GROUPS_META };
+                    recipients.groupCount = 1;
+                    recipients.groups     = &_sharedFrame.groupUuid;
+
+                    XrShareSpacesInfoMETA share{
+                        (XrStructureType)XR_TYPE_SHARE_SPACES_INFO_META };
+                    share.spaceCount    = 1;
+                    share.spaces        = &_sharedFrame.space;
+                    share.recipientInfo =
+                        reinterpret_cast<const XrShareSpacesRecipientBaseHeaderMETA *>(&recipients);
+
+                    XrAsyncRequestIdFB requestId = 0;
+                    XrResult r = _pfnShareSpaces(_session, &share, &requestId);
+                    if (XR_FAILED(r)) {
+                        finishSharedFrame(false, "xrShareSpacesMETA failed: " +
+                                                  std::to_string((int)r));
+                        break;
+                    }
+                    _sharedFrame.requestId = requestId;
+                    _sharedFrame.phase     = SharedFrameOp::Phase::Sharing;
+                }
+                break;
+            }
+
             // A component (LOCATABLE) finished enabling — re-query promptly so the
             // now-locatable plane gets built without waiting the full cadence.
-            auto *ev = reinterpret_cast<const XrEventDataSpaceSetStatusCompleteFB *>(&event);
             if (!XR_FAILED(ev->result) && !_sceneQueryInFlight) {
                 _lastSceneQuery = std::chrono::steady_clock::time_point{};  // re-arm next frame
             }
+            break;
+        }
+
+        case XR_TYPE_EVENT_DATA_SPATIAL_ANCHOR_CREATE_COMPLETE_FB: {
+            auto *ev = reinterpret_cast<const XrEventDataSpatialAnchorCreateCompleteFB *>(&event);
+            if (_sharedFrame.phase != SharedFrameOp::Phase::Creating ||
+                ev->requestId != _sharedFrame.requestId) break;
+
+            if (XR_FAILED(ev->result)) {
+                finishSharedFrame(false, "anchor creation failed: " +
+                                          std::to_string((int)ev->result));
+                break;
+            }
+
+            _sharedFrame.space     = ev->space;
+            _sharedFrame.spaceUuid = ev->uuid;
+            _sharedFrame.phase     = SharedFrameOp::Phase::EnablingComponents;
+
+            // STORABLE before SHARABLE: an anchor that is not saved locally has
+            // nothing to hand over. Each returns true only when it will actually
+            // raise a completion event, so already-enabled does not hang the count.
+            int pending = 0;
+            if (enableSharedFrameComponent(ev->space, XR_SPACE_COMPONENT_TYPE_STORABLE_FB)) pending++;
+            if (enableSharedFrameComponent(ev->space, XR_SPACE_COMPONENT_TYPE_SHARABLE_FB)) pending++;
+            _sharedFrame.pendingComponents = pending;
+
+            // Nothing to wait for — both were already enabled.
+            if (pending == 0) {
+                _sharedFrame.pendingComponents = 1;
+                XrEventDataSpaceSetStatusCompleteFB synthetic{
+                    XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB };
+                synthetic.result = XR_SUCCESS;
+                synthetic.space  = ev->space;
+                onSpatialEvent(*reinterpret_cast<const XrEventDataBuffer *>(&synthetic));
+            }
+            break;
+        }
+
+        case XR_TYPE_EVENT_DATA_SHARE_SPACES_COMPLETE_META: {
+            auto *ev = reinterpret_cast<const XrEventDataShareSpacesCompleteMETA *>(&event);
+            if (_sharedFrame.phase != SharedFrameOp::Phase::Sharing ||
+                ev->requestId != _sharedFrame.requestId) break;
+
+            if (XR_FAILED(ev->result)) {
+                finishSharedFrame(false, "sharing the frame failed: " +
+                                          std::to_string((int)ev->result));
+                break;
+            }
+            locateAndReportSharedFrame();
             break;
         }
         default:

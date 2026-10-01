@@ -15,6 +15,8 @@
 #include "VRODisplayOpenGLOpenXR.h"
 #include "VROInputControllerOpenXR.h"
 #include "VROARSessionOpenXR.h"
+#include "VRONode.h"
+#include "VRONodeCamera.h"
 #include "VROARScene.h"
 #include "VROSceneController.h"
 #include "VROLog.h"
@@ -39,7 +41,7 @@ static const char *const kRequiredExtensions[] = {
 static constexpr uint32_t kRequiredExtensionCount =
     sizeof(kRequiredExtensions) / sizeof(kRequiredExtensions[0]);
 
-static const char *const kOptionalExtensions[] = {
+static constexpr const char *const kOptionalExtensions[] = {
     XR_FB_PASSTHROUGH_EXTENSION_NAME,           // mixed reality (Quest 2 BW, Quest 3 color)
     XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME,  // 90 / 120 Hz mode
     XR_EXT_HAND_TRACKING_EXTENSION_NAME,        // M3: skeletal hand tracking (26 joints)
@@ -49,7 +51,54 @@ static const char *const kOptionalExtensions[] = {
     XR_FB_SPATIAL_ENTITY_EXTENSION_NAME,        // M5: spatial entity components
     XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME,  // M5: query stored room entities
     XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME, // eye-gaze ray as an onHover source (Quest Pro only)
+
+    // CL-H: co-location. All three are needed and none of them is optional to
+    // each other — an anchor has to be STORABLE before it can be SHARABLE, and
+    // sharing to a group needs the META extension on top of the FB pair.
+    //
+    // Requesting them here is not a formality. xrGetInstanceProcAddr refuses a
+    // function whose extension was not enabled at instance creation, so without
+    // these three lines `loadFn("xrShareSpacesMETA", …)` fails, _sharingAvailable
+    // stays false, and every shared-frame call answers "XR_META_spatial_entity_
+    // group_sharing not present" on a headset that supports it perfectly well.
+    XR_FB_SPATIAL_ENTITY_STORAGE_EXTENSION_NAME,      // CL-H: persist the anchor (STORABLE)
+    XR_FB_SPATIAL_ENTITY_SHARING_EXTENSION_NAME,      // CL-H: mark it shareable (SHARABLE)
+    XR_META_SPATIAL_ENTITY_SHARING_EXTENSION_NAME,       // CL-H: declares xrShareSpacesMETA itself
+    XR_META_SPATIAL_ENTITY_GROUP_SHARING_EXTENSION_NAME, // CL-H: the group-uuid recipient and filter
 };
+static constexpr size_t kOptionalExtensionCount =
+    sizeof(kOptionalExtensions) / sizeof(kOptionalExtensions[0]);
+
+// Checked here rather than trusted, because the failure has no symptom on this
+// side of the bridge. An extension missing from the list above is not a compile
+// error and not a runtime warning: xrGetInstanceProcAddr simply refuses the
+// function, the capability flag stays false, and the feature reports itself
+// unsupported on hardware that supports it. Co-location shipped that way once —
+// every layer beneath was finished and three names were absent from this array.
+//
+// Recursive rather than looping: this has to be a constant expression under
+// -std=c++14, which is what the Android build uses.
+constexpr bool xrSameName(const char *a, const char *b) {
+    return *a == *b && (*a == '\0' || xrSameName(a + 1, b + 1));
+}
+constexpr bool xrListHas(const char *const *list, size_t n, const char *needle) {
+    return n != 0 && (xrSameName(list[n - 1], needle) || xrListHas(list, n - 1, needle));
+}
+
+static_assert(xrListHas(kOptionalExtensions, kOptionalExtensionCount,
+                        XR_FB_SPATIAL_ENTITY_STORAGE_EXTENSION_NAME),
+              "co-location: an anchor must be STORABLE before it can be shared");
+static_assert(xrListHas(kOptionalExtensions, kOptionalExtensionCount,
+                        XR_FB_SPATIAL_ENTITY_SHARING_EXTENSION_NAME),
+              "co-location: the SHARABLE component needs XR_FB_spatial_entity_sharing");
+static_assert(xrListHas(kOptionalExtensions, kOptionalExtensionCount,
+                        XR_META_SPATIAL_ENTITY_SHARING_EXTENSION_NAME),
+              "co-location: xrShareSpacesMETA is declared by XR_META_spatial_entity_sharing, not "
+              "by the group-sharing extension \u2014 enabling only the latter loads no function");
+static_assert(xrListHas(kOptionalExtensions, kOptionalExtensionCount,
+                        XR_META_SPATIAL_ENTITY_GROUP_SHARING_EXTENSION_NAME),
+              "co-location: xrShareSpacesMETA is unreachable unless this is enabled at "
+              "instance creation — see VROARSessionOpenXRSharedFrame.cpp");
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Utility macros
@@ -77,6 +126,10 @@ static const char *const kOptionalExtensions[] = {
 // ──────────────────────────────────────────────────────────────────────────────
 // Conversion helpers
 // ──────────────────────────────────────────────────────────────────────────────
+
+static VROVector3f xrVec3ToVRO(XrVector3f v) {
+    return VROVector3f(v.x, v.y, v.z);
+}
 
 static VROMatrix4f xrPoseToMatrix(const XrPosef &pose) {
     VROQuaternion q(pose.orientation.x, pose.orientation.y,
@@ -175,6 +228,11 @@ VROSceneRendererOpenXR::VROSceneRendererOpenXR(VRORendererConfiguration config,
     // VROSceneRenderer::_renderer is null until explicitly set here — every other
     // platform (GVR, OVR) does the equivalent in their constructor.
     _renderer = std::make_shared<VRORenderer>(config, _inputController);
+
+    // Point-of-view node for the head position; updated each frame in renderFrame().
+    _pointOfView = std::make_shared<VRONode>();
+    _pointOfView->setCamera(std::make_shared<VRONodeCamera>());
+    _renderer->setPointOfView(_pointOfView);
 
     // OpenXR owns its own render thread — bypass the GLSurfaceView dispatcher.
     // VROPlatformDrainRendererQueue() is called at the top of each renderFrame().
@@ -741,6 +799,22 @@ void VROSceneRendererOpenXR::attachARSceneIfNeeded(
     }
 }
 
+std::vector<std::shared_ptr<VROARHitTestResult>>
+VROSceneRendererOpenXR::performARHitTest(VROVector3f rayOrigin, VROVector3f rayDestination) {
+    if (!_arSession) {
+        return {};
+    }
+    return _arSession->performARHitTest(rayOrigin, rayDestination - rayOrigin);
+}
+
+std::vector<std::shared_ptr<VROARHitTestResult>>
+VROSceneRendererOpenXR::performARHitTestWithRay(VROVector3f ray) {
+    if (!_arSession || !_renderer) {
+        return {};
+    }
+    return _arSession->performARHitTest(_renderer->getCamera().getPosition(), ray);
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Teardown
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1021,7 +1095,17 @@ void VROSceneRendererOpenXR::pollEvents() {
             case XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB:
             case XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB:
             case XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB:
-                // XR_FB_scene room-entity query + component-enable events.
+            // CL-H. Every spatial-entity call is asynchronous and answers through
+            // an event here, so an event this switch does not forward is a call
+            // that never completes — no error, no timeout, just a callback that
+            // is never invoked. These two were falling into `default` while
+            // onSpatialEvent had handlers waiting for them, which is why
+            // xrCreateSpatialAnchorFB succeeded on device and co-location still
+            // hung: the anchor existed and nothing was told about it.
+            case XR_TYPE_EVENT_DATA_SPATIAL_ANCHOR_CREATE_COMPLETE_FB:
+            case XR_TYPE_EVENT_DATA_SHARE_SPACES_COMPLETE_META:
+                // XR_FB_scene room-entity query + component-enable events, and
+                // the anchor create / share completions co-location waits on.
                 if (_arSession) {
                     _arSession->onSpatialEvent(event);
                 }
@@ -1135,6 +1219,12 @@ void VROSceneRendererOpenXR::renderFrame() {
             headPoseMatrix[13] = 0.0f;
             headPoseMatrix[14] = 0.0f;
             VROMatrix4f leftProjMatrix  = xrFovToProjection(fov0);
+
+            // The head position stripped above reaches the camera through the
+            // point-of-view node. Use the mid-eye point.
+            VROVector3f midEye = (xrVec3ToVRO(views[0].pose.position) +
+                                  xrVec3ToVRO(views[1].pose.position)).scale(0.5f);
+            _pointOfView->getCamera()->setPosition(midEye);
 
             _renderer->prepareFrame(_frame++, leftViewport, viroFov,
                                     headPoseMatrix, leftProjMatrix, _driver);

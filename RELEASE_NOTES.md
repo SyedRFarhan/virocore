@@ -1,60 +1,38 @@
 # Release Notes
 
-## v2.58.1
+## v3.0.2
 
-### Highlights
+Web renderer fixes, Quest input and capture, and cloud anchors and co-location that work with a signed-in user instead of an API key. The web build ships inside `@reactvision/viro-web-renderer` 1.0.1, and the native build inside `@reactvision/react-viro` 3.0.2. It links ReactVisionCCA 1.3.0 on every platform, visionOS included.
 
-**AR session recording fixes**
+### Web
 
-- **The clip no longer plays sideways (iOS and Android).** Recordings carried no rotation at all, so they played in the camera sensor's landscape orientation however the device was held. Both recorders now tag the file for a quarter turn clockwise on playback — Android via `MediaMuxer.setOrientationHint()`, iOS via `AVAssetWriterInput.transform`.
-- **The IMU is in the right units on iOS.** CoreMotion reports acceleration in G and Android reports m/s², but `session.jsonl` has one schema for both, so every `imu.accel` and `pose.gravity` iOS wrote was off by 9.81×. iOS now scales to m/s². Against tinyvio on a real recording this moved tracking from 0% of frames to 96%.
-- **One pose per frame on iOS.** ARKit can hand the recorder the same frame twice; the duplicate used to add a pose line while the muxer dropped its video frame, sliding every later pose onto the wrong frame. Duplicates are now dropped whole, and a pose is only written once its frame has actually reached the encoder — so the pairing holds even if the encoder refuses one. A session that loses video entirely still keeps its full IMU/pose sidecar.
-- **Colour is correct again (Android).** Recorded `video.mp4` came out with sharp, correctly-framed luma but large green/magenta blocks over it: the encoder was configured with `COLOR_FormatYUV420Flexible` — an abstract format, not a byte layout — and fed a tightly-packed planar I420 buffer, which most devices read as NV12 semi-planar. Frames now go through `MediaCodec.getInputImage()` and honour the encoder's real per-plane strides.
+- **The heap grows.** It was fixed at 256 MB, and a single generated or photogrammetry GLB of 30 to 40 MB crossed it once decoded. `abort("OOM")` is permanent in Emscripten, so the whole renderer died rather than the one model. The heap now grows to 2 GB. A failure past that still aborts, and `viro-web-renderer` reports it through `onAbort`.
+- **Taps are no longer mirrored vertically.** Y was flipped twice on the way to `unproject`.
+- **AR holds the last pose through a tracking dropout** instead of snapping the scene to identity rotation. Limited applies the new rotation and holds the position.
+- **Source textures** (`viroCreateSourceTexture`, `viroUpdateTextureFromSource`) are filled by the GPU straight from a `<video>`, `<canvas>`, `ImageBitmap` or `VideoFrame`. The AR camera feed uses them instead of a per-frame readback and upload.
 
-### Notes
+### Meta Quest
 
-- The rotation is container metadata only, on both platforms. Encoded frames stay sensor-native so they keep matching the intrinsics in `session.jsonl`. **Anything that decodes `video.mp4` for tracking must pass `-noautorotate`** — ffmpeg would otherwise rotate the pixels while `ffprobe` still reports the unrotated size the intrinsics assume, which goes wrong silently. Older recordings carry no matrix, so the flag is harmless on them.
-- **iOS `imu.accel`/`pose.gravity` are now m/s², where they used to be G.** Android was always m/s². The format only shipped in 2.58.0, so there is effectively no earlier iOS data to reconcile.
-- Pairs with `@reactvision/react-viro` 2.58.1.
+- **Gaze works on every Quest.** Where there is no eye tracker it falls back to the head pose. The head-pose hit drives hover and the reticle only, so it never takes fuse, pinch, rotate or drag away from the controller in use.
+- **Screen capture.** `ViroViewOpenXR` now creates a `ViroMediaRecorder`, sized to one eye's swapchain. A passthrough capture holds the virtual content on transparency, since the OS composites the room underneath.
+- **AR hit test** against the planes the session tracks, reachable through `ViroViewOpenXR.performARHitTestWithRay` from the camera along a ray or from an origin to a destination.
+- **Two drags at once, one per hand.** Each hand drags its own node and releases it independently. A hand can't grab a node the other one holds, and its own `onMove` and fuse stay on what it points at. Single-pointer platforms behave as before.
+- **Controllers vibrate on click**, on the hand that pressed.
+- **The left-palm menu pinch** with hand tracking reaches the app as the Menu button does. A pinch made during a system gesture no longer also counts as a select.
 
-See [`CHANGELOG.md`](./CHANGELOG.md) for full detail.
+### Cloud anchors and co-location
 
----
+- **A signed-in session authenticates cloud anchors and the co-location channel** (`VROReactVisionAuth`, `com.viro.core.ReactVisionAuth`). Each request reads its credential when it is sent, and a session wins over a key. On iOS a session that arrives after the AR scene mounted is picked up. With neither a session nor a key, a request fails right away with "Not signed in".
+- **Cancelling works.** `rvCancelOperations()` (`ARScene.rvCancelOperations()` on Android) cancels pending ReactVision hosts and resolves, which report `ErrorCancelled` once, and closes an open scan. An upload already in flight can still leave an anchor, which expires with its TTL.
+- **Scan status reports its points.** `triangulatedPoints` and `minTriangulatedPoints` show how far a scan is from the host floor.
+- **A scan now needs 300 triangulated points to host, up from 40.** This applies to key-only apps too. Maps of 96 and 211 points used to host, and then no other device could resolve against them.
 
-## v2.58.0
+### All platforms
 
-### Highlights
-
-**AR Session Recording**
-
-- `VROARSession` gains an optional local recording surface (`startRecording`/`stopRecording`/`getRecordingStatus`) — `video.mp4` + `session.jsonl` (raw IMU + ground-truth pose), for offline analysis/replay via `tinyvio`. iOS (`AVAssetWriter`) and Android (`MediaCodec`/`MediaMuxer`) implementations, both with sorted, race-free sidecar/video finalization.
-
-**Fixes**
-
-- glTF: sparse accessors and non-indexed (draw-arrays) primitives no longer fail to load (VIRO-3664).
-
-### Notes
-
-- Pairs with `@reactvision/react-viro` 2.58.0.
-
-See [`CHANGELOG.md`](./CHANGELOG.md) for full detail.
-
----
-
-## v2.57.5
-
-### Highlights
-
-- **Eye-gaze input source on Meta Quest (`XR_EXT_eye_gaze_interaction`).** When the runtime reports eye-tracking support (Quest Pro), the OpenXR renderer enables the extension and dispatches the gaze pose as an additional input source (`ViroOculus::EyeGaze`) through the existing hit-test/hover pipeline — surfaced in React as the new `onGaze` prop. `EYE_TRACKING` permission declared in the manifests. No-op on headsets without eye-tracking hardware.
-- **Per-frame video watermark support (Android).** New `ViroMediaRecorder.setWatermark(bitmap, widthFraction, bottomMarginFraction)` composites a watermark as a GL quad into each recorded frame before the encoder swap (aspect-preserved, bottom-center), letting the bridge burn the free-tier watermark into video at parity with iOS's CoreImage compositing.
-- **Crash loading animated glTF models with a zero-duration animation channel.** A single-keyframe / zero-duration skeletal channel (legal glTF) triggered a divide-by-zero → `NaN` keyframe times → `std::sort` heap corruption → `SIGSEGV` in `resampleSkeletalChannelsToCommonGrid`. The time normalizer now guards the zero duration and the resample skips non-finite values.
-- **Media recording writes to app-specific storage (Android).** `ViroMediaRecorder` no longer writes to the public directory that fails with `EACCES` under scoped storage on API 29+, so recordings/screenshots are always produced; gallery publishing is handled scoped-safely by the bridge.
-- **AR anchor use-after-free hardening.** `nativeCreateAnchoredNode` null-checks the scene-controller ref before dereferencing, so a stale/zeroed ref (anchor retry racing scene teardown) returns null instead of crashing.
-
-### Notes
-
-- Rebuild the prebuilt AARs before publishing.
-- Eye gaze requires the `com.oculus.permission.EYE_TRACKING` runtime grant on Quest Pro; unsupported/ungranted degrades to a no-op (controllers/hands unaffected).
-- Pairs with `@reactvision/react-viro` 2.57.5.
-
-See [`CHANGELOG.md`](./CHANGELOG.md) for full detail.
+- **Loading a glTF no longer copies the model.** It moves into a shared pointer and images decode in place, which lowers peak memory on large files. `VROPlatformLoadImageWithBufferedData` takes its buffer by `const &`.
+- **Remounting a navigator with physics no longer crashes** (`btDbvtBroadphase::destroyProxy` on teardown).
+- **iOS: text no longer comes back garbled after a navigator remounts.** The old view's GL cleanup ran in the new view's context.
+- **Android: remounting a navigator no longer crashes** (`AAssetManager_open` on a null manager in the new renderer's first frame).
+- **Quest: hit tests, screenshots and recordings work.** A hit test from JS crashed on the OpenXR thread, a screenshot aborted on an assertion, and every recording after the first came out black.
+- **Quest: the laser follows a dragged object,** and a drag whose node leaves the scene (a scene change mid-drag) ends instead of crashing.
+- **iOS: a gesture in flight during AR teardown no longer crashes** (`EXC_BAD_ACCESS` in `handleLongPress:`).

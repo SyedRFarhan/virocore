@@ -44,6 +44,14 @@
 static const float ON_DRAG_DISTANCE_THRESHOLD = 0.01;
 static const float ON_PINCH_SCALE_THRESHOLD = 0.02;
 static const float ON_ROTATE_THRESHOLD = 0.01; // in radians (~.5729 degrees)
+
+// Distance from a FixedToPlane drag plane within which a node counts as already
+// on it, so starting a drag does not snap it to the aim point.
+static const float ON_PLANE_DISTANCE_THRESHOLD = 0.01;
+
+// Shortest in-plane component of the aim direction that still names a direction
+// to travel along a drag plane. Below it the aim is square to the plane.
+static const float MIN_DRAG_AIM_IN_PLANE = 0.0001;
 static float kSceneBackgroundDistance = 8;
 
 /*
@@ -88,9 +96,15 @@ public:
     }
 
     void attachScene(std::shared_ptr<VROScene> scene) {
+        // Drags hold nodes of the scene they started in; one left open across
+        // a scene change would keep freezing its ray's hit in the new scene.
+        if (scene != _scene) {
+            endAllDrags();
+        }
         _scene = scene;
     }
     void detachScene() {
+        endAllDrags();
         _scene = nullptr;
     }
     
@@ -183,20 +197,28 @@ protected:
 
     /*
      Source-aware hit-node update. Stores the result both in the legacy
-     `_hitResult` (so single-pointer subsystems — drag, fuse, pinch, rotate —
+     `_hitResult` (so single-pointer subsystems — fuse, pinch, rotate —
      keep working unchanged) and in `_hitResultsBySource[source]` so that
      gaze/click events can resolve against the specific input source that
      produced them. Used by backends with multiple simultaneous pointers
      (e.g. OpenXR with two hands tracked at once).
      */
     void updateHitNode(int source, const VROCamera &camera,
-                       VROVector3f origin, VROVector3f ray);
+                       VROVector3f origin, VROVector3f ray,
+                       bool mirrorToLegacy = true);
 
     /*
-     Returns the per-source hit result if one was recorded for this source,
-     otherwise falls back to the legacy single-source `_hitResult`.
+     Returns the per-source hit result recorded for this source's ray (see
+     rayForSource), otherwise falls back to the legacy single-source `_hitResult`.
      */
     std::shared_ptr<VROHitTestResult> getHitResultForSource(int source) const;
+
+    /*
+     Maps a button source onto the source whose aim ray hit-tests for it, so a
+     grip or face button resolves against its own hand's hit, hover and drag
+     state. Identity by default (single-pointer backends).
+     */
+    virtual int rayForSource(int source) const { return source; }
 
     /*
      VRODraggedObject encapsulates all the information that needs to be tracked
@@ -210,35 +232,87 @@ protected:
         VROVector3f _forwardOffset;
         float _draggedDistanceFromController;
         VROEventDelegate::DragState _dragState;
+
+        /*
+         Ray (see rayForSource) that started the drag and alone may move or end
+         it. kUnownedSource on single-pointer backends, whose button and ray
+         report under different source ids.
+         */
+        int _source;
+
+        /*
+         Owning ray's latest pose. Drag math reads these rather than the shared
+         _lastKnown*, which the other hand overwrites every frame.
+         */
+        VROVector3f _position;
+        VROVector3f _forward;
+
+        /*
+         Last drag-to position reported through onDrag for this drag, used to
+         throttle notifications. Seeded from _lastDraggedNodePosition so a
+         single-pointer backend throttles exactly as it did with one slot.
+         */
+        VROVector3f _lastNotifiedPosition;
     };
+    static constexpr int kUnownedSource = -1;
     
     /*
-     Last hit result that we are performing a drag event on.
+     Active drags, keyed by the ray that owns each one (VRODraggedObject::_source).
+     Multi-pointer backends (OpenXR: one entry per hand) can hold several at
+     once; single-pointer backends hold at most one, under kUnownedSource.
+     A node is never in more than one entry.
      */
-    std::shared_ptr<VRODraggedObject> _lastDraggedNode;
+    std::map<int, std::shared_ptr<VRODraggedObject>> _draggedObjects;
+
+    /*
+     The drag moved or ended by the given ray: the one it owns, otherwise an
+     unowned (single-pointer) drag. nullptr if neither exists.
+     */
+    std::shared_ptr<VRODraggedObject> getDraggedObject(int ray) const;
+
+    /*
+     True while any drag is active on this controller.
+     */
+    bool isDragging() const {
+        return !_draggedObjects.empty();
+    }
+
+    /*
+     End the drag stored under the given key, if any. endAllDrags ends every one.
+     */
+    void endDrag(int key);
+    void endAllDrags();
+
+    /*
+     True if node is ancestor itself or lies in ancestor's subtree.
+     */
+    static bool isSameOrAncestor(const std::shared_ptr<VRONode> &ancestor,
+                                 std::shared_ptr<VRONode> node);
 
     /*
      This function is meant to be called to run the dragging logic after onMove
      deals with other events, etc. This allows for the dragging logic to be overridden.
+     It moves only the drag owned by the given source (see getDraggedObject).
      */
     virtual void processDragging(int source);
 
     /*
      This function returns the next drag position for drag type FixedDistance
      */
-    VROVector3f getDragPositionFixedDistance();
+    VROVector3f getDragPositionFixedDistance(const std::shared_ptr<VRODraggedObject> &drag);
 
     /*
      This function returns the next drag position for drag type FixedToPlane
      */
-    VROVector3f getDragPositionFixedToPlane();
+    VROVector3f getDragPositionFixedToPlane(const std::shared_ptr<VRODraggedObject> &drag);
 
     /*
      Returns the position of the intersection point on the given node's configured fixed
-     plane, based on a rayIntersectPlane test performed from the _lastKnownPosition in
-     the direction of _lastKnownForward.
+     plane, based on a rayIntersectPlane test performed from the owning ray's pose stored
+     on the given drag.
      */
-    VROVector3f getPlaneIntersect(std::shared_ptr<VRONode> node);
+    VROVector3f getPlaneIntersect(std::shared_ptr<VRONode> node,
+                                  const std::shared_ptr<VRODraggedObject> &drag);
 
     /*
      Last result that was returned from the hit test.
@@ -260,6 +334,17 @@ protected:
      Last known position of the node that was dragged previously by this controller.
      */
     VROVector3f _lastDraggedNodePosition;
+
+    /*
+     Latest pose each source reported through onMove. A ClickDown seeds its
+     drag from its own ray's pose rather than _lastKnown*, which holds
+     whichever source moved last this frame.
+     */
+    struct VROSourcePose {
+        VROVector3f position;
+        VROVector3f forward;
+    };
+    std::map<int, VROSourcePose> _lastKnownPoseBySource;
     
     /*
      The pointer's normalized forward vector indicating where the controller
@@ -374,6 +459,21 @@ private:
     };
     std::map<int, HoverPending> _hoverPendingBySource;
     HoverPending _hoverPending;  // legacy single-source fallback
+
+    /*
+     Clicks get a longer grace than hover exits: the press motion tilts the
+     aim by 1–3°, about the height of a small button at arm's length. While
+     a hover exit is pending the click follows the highlight; once the exit
+     is confirmed, a click that hits nothing clickable still goes to the node
+     the ray left less than kClickGraceMillis ago.
+     */
+    static constexpr double kClickGraceMillis = 150.0;
+    struct HoverExit {
+        std::shared_ptr<VRONode> node;   // last node whose hover exit was confirmed
+        double leftMillis = -1.0;        // when the ray first left it
+    };
+    std::map<int, HoverExit> _hoverExitBySource;
+    HoverExit _hoverExit;  // legacy single-source fallback
 
     /*
      Returns the first node that is able to handle the event action by bubbling it up.
