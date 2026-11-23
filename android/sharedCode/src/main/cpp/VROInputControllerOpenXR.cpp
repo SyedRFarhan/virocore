@@ -5,6 +5,7 @@
 // MIT License — see LICENSE file.
 
 #include "VROInputControllerOpenXR.h"
+#include "VROHitTestResult.h"
 #include <android/log.h>
 #include <cmath>
 #include "VROLog.h"
@@ -330,6 +331,7 @@ void VROInputControllerOpenXR::onProcess(XrSession session, XrSpace baseSpace,
         }
     }
 
+    bool rightFresh = rightValid, leftFresh = leftValid;
     // Apply per-source hysteresis (B18) so a single bad probe doesn't flip
     // the aim source over to hand tracking and back, which previously caused
     // hover ENTER/EXIT oscillation.
@@ -547,6 +549,8 @@ void VROInputControllerOpenXR::onProcess(XrSession session, XrSpace baseSpace,
                  rightHandValid, rightHandPos, rightHandRot, rightHandForward,
                  leftHandValid,  leftHandPos,  leftHandRot,  leftHandForward);
 
+    if (!rightValid) rightFresh = rightHandValid;
+    if (!leftValid) leftFresh = leftHandValid;
     // Hysteresis on hand-tracking poses too — they flicker more than
     // controllers (joint visibility depends on hand orientation).
     rightHandValid = stickyPose(_rightHandAim, rightHandValid,
@@ -568,6 +572,8 @@ void VROInputControllerOpenXR::onProcess(XrSession session, XrSpace baseSpace,
         leftValid   = true;
     }
 
+    _environmentRight = {1, rightFresh, {rightPos.x, rightPos.y, rightPos.z}, {rightForward.x, rightForward.y, rightForward.z}, -1};
+    _environmentLeft = {4, leftFresh, {leftPos.x, leftPos.y, leftPos.z}, {leftForward.x, leftForward.y, leftForward.z}, -1};
     // ── Per-source dispatch — both hands handled independently ──────────────
     // Each side calls the source-aware updateHitNode so its hit/hover/click
     // state is tracked separately in VROInputControllerBase. Button edges
@@ -1014,4 +1020,15 @@ void VROInputControllerOpenXR::updateLaserViz(int source,
         hitPoint = origin + forward.scale(kNoHitRange);
     }
     presenter->updateAimRay(source, origin, hitPoint, true /* visible */);
+}
+
+std::vector<VROEnvironmentRay> VROInputControllerOpenXR::getEnvironmentRays(const VROCamera &camera) {
+    auto p = camera.getPosition(), d = camera.getForward();
+    std::vector<VROEnvironmentRay> rays {_environmentRight, _environmentLeft,
+        {0, true, {p.x,p.y,p.z}, {d.x,d.y,d.z}, -1}};
+    for (auto &ray : rays) {
+        auto hit = getHitResultForSource(ray.source == 0 ? ViroOculus::EyeGaze : ray.source);
+        if (hit && !hit->isBackgroundHit() && hit->getNode()) ray.virtualHitDistance = hit->getDistance();
+    }
+    return rays;
 }

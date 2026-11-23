@@ -187,6 +187,27 @@ VRO_METHOD(jint, nativeGetEyeHeight)(VRO_ARGS
     return xrRenderer ? (jint)xrRenderer->getEyeHeight() : 0;
 }
 
+VRO_METHOD(void, nativeConfigureEnvironmentRaycast)(VRO_ARGS jlong rendererRef, jboolean enabled, jfloat distance, jfloat hz) {
+    auto xr = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(Renderer::native(rendererRef));
+    if (xr) xr->configureEnvironmentRaycast(enabled, distance, hz);
+}
+VRO_METHOD(jstring, nativeGetEnvironmentRaycastSnapshot)(VRO_ARGS jlong rendererRef, jint source) {
+    auto xr = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(Renderer::native(rendererRef));
+    std::string result = xr ? xr->getEnvironmentRaycastSnapshot(source) : "{\"state\":\"unavailable\",\"status\":\"unavailable\"}";
+    return env->NewStringUTF(result.c_str());
+}
+
+VRO_METHOD(jboolean, nativeRequestSpatialQuery)(VRO_ARGS jlong ref, jint id, jlong ns, jlong epoch,
+        jfloat ox, jfloat oy, jfloat oz, jfloat dx, jfloat dy, jfloat dz) {
+    auto xr = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(Renderer::native(ref));
+    return xr && xr->requestSpatialQuery(id, ns, epoch, {ox,oy,oz}, {dx,dy,dz});
+}
+VRO_METHOD(jstring, nativeTakeSpatialQuery)(VRO_ARGS jlong ref, jint id) {
+    auto xr = std::dynamic_pointer_cast<VROSceneRendererOpenXR>(Renderer::native(ref));
+    auto result = xr ? xr->takeSpatialQuery(id) : std::string("{\"status\":\"unavailable\"}");
+    return env->NewStringUTF(result.c_str());
+}
+
 // Defined in VRORendererARCore_JNI.cpp: convert AR hit results to
 // com.viro.core.ARHitTestResult[] and deliver them on the application thread.
 void invokeARResultsCallback(std::vector<std::shared_ptr<VROARHitTestResult>> &results, jweak weakCallback);

@@ -111,6 +111,25 @@ public class ViroViewOpenXR extends ViroView {
         }
     }
 
+    /** Physical surface queries, independent of Space Setup. Sources: 0 head, 1 right, 4 left.
+     * Calls before startup are retained; range and rate can change without rebuilding. */
+    public void configureEnvironmentRaycast(boolean enabled, float maxDistance, float updateHz) {
+        if (mDestroyed) return;
+        mPendingEnvironmentRaycast = new float[]{enabled ? 1f : 0f, maxDistance, updateHz};
+        if (mNativeRenderer != null) mNativeRenderer.configureEnvironmentRaycast(enabled, maxDistance, updateHz);
+    }
+    /** Cached v1 JSON: supported/state/status, epoch, sampleId, ageMs, and valid hit pose.
+     * Only hit and hit_position_only contain usable positions. Clear session markers when epoch changes. */
+    public boolean requestSpatialQuery(int id, long ns, long epoch, float ox, float oy, float oz, float dx, float dy, float dz) {
+        return mNativeRenderer != null && !mDestroyed && mNativeRenderer.requestSpatialQuery(id, ns, epoch, ox, oy, oz, dx, dy, dz);
+    }
+    public String takeSpatialQuery(int id) {
+        return mNativeRenderer != null && !mDestroyed ? mNativeRenderer.takeSpatialQuery(id) : "{\"status\":\"unavailable\"}";
+    }
+    public String getEnvironmentRaycastSnapshot(int source) {
+        return mNativeRenderer != null && !mDestroyed ? mNativeRenderer.getEnvironmentRaycastSnapshot(source)
+            : "{\"state\":\"unavailable\",\"status\":\"unavailable\"}";
+    }
     private AssetManager mAssetManager;
     private OpenXRRenderCommandQueue mRenderQueue = new OpenXRRenderCommandQueue();
     private List<FrameListener> mFrameListeners = new CopyOnWriteArrayList<>();
@@ -129,6 +148,7 @@ public class ViroViewOpenXR extends ViroView {
     private Boolean mPendingHandTrackingEnabled = null;
     // {opacity, edgeR, edgeG, edgeB, edgeA} or null if never set.
     private float[] mPendingPassthroughStyle = null;
+    private float[] mPendingEnvironmentRaycast = null;
 
     // ── Constructors ─────────────────────────────────────────────────────────────
 
@@ -253,6 +273,11 @@ public class ViroViewOpenXR extends ViroView {
         if (mPendingPassthroughStyle != null) {
             float[] s = mPendingPassthroughStyle;
             mNativeRenderer.setPassthroughStyle(s[0], s[1], s[2], s[3], s[4]);
+        }
+
+        if (mPendingEnvironmentRaycast != null) {
+            float[] raycast = mPendingEnvironmentRaycast;
+            mNativeRenderer.configureEnvironmentRaycast(raycast[0] != 0, raycast[1], raycast[2]);
         }
 
         // Notify caller that the renderer is ready. Posted async to keep the
@@ -653,6 +678,10 @@ public class ViroViewOpenXR extends ViroView {
         if (mWeakActivity.get() != activity || mNativeRenderer == null) {
             return;
         }
+        // Attachment can initialise the view after the Activity was already paused.
+        // onStop still stops native rendering, so its Java resume guard must agree;
+        // otherwise the next onResume incorrectly skips restarting the render loop.
+        mResumed = false;
         // onStop joins the render thread in C++.
         mNativeRenderer.onStop();
     }

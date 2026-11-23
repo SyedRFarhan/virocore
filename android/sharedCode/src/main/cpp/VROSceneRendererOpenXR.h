@@ -25,6 +25,7 @@
 
 #include "VROSceneRenderer.h"
 #include "VROARHitTestResult.h"
+#include "VROEnvironmentRaycasterOpenXR.h"
 #include <memory>
 #include <thread>
 #include <atomic>
@@ -136,7 +137,21 @@ public:
     std::vector<std::shared_ptr<VROARHitTestResult>>
     performARHitTestWithRay(VROVector3f ray);
 
+    void configureEnvironmentRaycast(bool enabled, float maxDistance, float updateHz) {
+        _environmentRaycaster.configure(enabled, maxDistance, updateHz);
+    }
+    bool requestSpatialQuery(int id, int64_t ns, long epoch, XrVector3f origin, XrVector3f direction) {
+        return _environmentRaycaster.requestSpatialQuery(id, ns, epoch, origin, direction);
+    }
+    std::string takeSpatialQuery(int id) { return _environmentRaycaster.takeSpatialQuery(id); }
+    std::string getEnvironmentRaycastSnapshot(int source) {
+        return _environmentRaycaster.snapshot(source);
+    }
+
 private:
+    VROEnvironmentRaycasterOpenXR _environmentRaycaster;
+    bool _environmentRaycastAvailable = false;
+    XrTime _environmentInvalidUntil = 0;
 
     // ── OpenXR core handles ───────────────────────────────────────────────────
     XrInstance      _instance   = XR_NULL_HANDLE;

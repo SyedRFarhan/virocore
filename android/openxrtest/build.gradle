@@ -26,6 +26,7 @@ android {
             minifyEnabled false
         }
         release {
+            signingConfig signingConfigs.debug
             minifyEnabled false
         }
     }

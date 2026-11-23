@@ -68,6 +68,7 @@ public:
 
     /* Predicted display time for the current frame — set before updateFrame(). */
     void setDisplayTime(XrTime displayTime) { _displayTime = displayTime; }
+    void setBaseSpace(XrSpace space) { _baseSpace = space; }
 
     /* Forward FB spatial-query events (polled by the renderer's xrPollEvent loop). */
     void onSpatialEvent(const XrEventDataBuffer &event);

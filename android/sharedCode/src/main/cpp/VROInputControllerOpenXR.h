@@ -33,6 +33,7 @@
 #include <vector>
 #include <openxr/openxr.h>
 #include "VROInputControllerBase.h"
+#include "VROEnvironmentRaycasterOpenXR.h"
 
 class VROInputControllerOpenXR : public VROInputControllerBase {
 public:
@@ -101,6 +102,7 @@ public:
         _backButtonCallback = std::move(callback);
     }
 
+    std::vector<VROEnvironmentRay> getEnvironmentRays(const VROCamera &camera);
 protected:
     std::shared_ptr<VROInputPresenter> createPresenter(
         std::shared_ptr<VRODriver> driver) override;
@@ -113,6 +115,8 @@ protected:
     int rayForSource(int source) const override;
 
 private:
+    VROEnvironmentRay _environmentRight {1, false, {}, {}, -1};
+    VROEnvironmentRay _environmentLeft {4, false, {}, {}, -1};
     /*
      * Buttons and gestures are polled before this frame's hit update, so
      * their edges are queued and flushed at the end of onProcess.

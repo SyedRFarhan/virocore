@@ -42,6 +42,9 @@ static constexpr uint32_t kRequiredExtensionCount =
     sizeof(kRequiredExtensions) / sizeof(kRequiredExtensions[0]);
 
 static constexpr const char *const kOptionalExtensions[] = {
+    "XR_KHR_convert_timespec_time",
+    XR_META_ENVIRONMENT_RAYCAST_EXTENSION_NAME,
+    XR_EXT_FUTURE_EXTENSION_NAME,
     XR_FB_PASSTHROUGH_EXTENSION_NAME,           // mixed reality (Quest 2 BW, Quest 3 color)
     XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME,  // 90 / 120 Hz mode
     XR_EXT_HAND_TRACKING_EXTENSION_NAME,        // M3: skeletal hand tracking (26 joints)
@@ -303,10 +306,18 @@ bool VROSceneRendererOpenXR::initOpenXR() {
         }
     }
 
+    auto available = [&](const char *name) {
+        for (const auto &ext : availableExts) if (strcmp(ext.extensionName, name) == 0) return true;
+        return false;
+    };
+    _environmentRaycastAvailable = available(XR_META_ENVIRONMENT_RAYCAST_EXTENSION_NAME)
+        && available(XR_EXT_FUTURE_EXTENSION_NAME);
+    ALOGV("Environment raycast advertised=%d future=%d", (int)available(XR_META_ENVIRONMENT_RAYCAST_EXTENSION_NAME), (int)available(XR_EXT_FUTURE_EXTENSION_NAME));
     // Build the extension list: required + available optionals
     std::vector<const char *> enabledExts(kRequiredExtensions,
                                            kRequiredExtensions + kRequiredExtensionCount);
     for (auto *optExt : kOptionalExtensions) {
+        if (strcmp(optExt, XR_META_ENVIRONMENT_RAYCAST_EXTENSION_NAME) == 0 && !_environmentRaycastAvailable) continue;
         for (auto &ext : availableExts) {
             if (strcmp(ext.extensionName, optExt) == 0) {
                 enabledExts.push_back(optExt);
@@ -358,6 +369,8 @@ bool VROSceneRendererOpenXR::initOpenXR() {
     sysInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     XR_RETURN_FALSE(xrGetSystem(_instance, &sysInfo, &_systemId));
     ALOGV("xrGetSystem OK  systemId=%llu", (unsigned long long)_systemId);
+
+    _environmentRaycaster.init(_instance, _systemId, _environmentRaycastAvailable);
 
     // ── Probe eye-gaze support ────────────────────────────────────────────────
     // The extension being present doesn't mean the device has eye-tracking
@@ -830,6 +843,7 @@ void VROSceneRendererOpenXR::destroySwapchains() {
 }
 
 void VROSceneRendererOpenXR::destroySession() {
+    _environmentRaycaster.destroy();
     // AR session teardown — destroy the plane detector before the XrSession.
     if (_arSession) {
         _arSession->destroyPlaneDetector();
@@ -902,6 +916,7 @@ void VROSceneRendererOpenXR::onResume() {
 }
 
 void VROSceneRendererOpenXR::onPause() {
+    _environmentRaycaster.invalidate();
     if (!_running || _paused) {
         ALOGV("onPause — already paused or not running, skipping");
         return;
@@ -1012,6 +1027,8 @@ void VROSceneRendererOpenXR::recenterTracking() {
     if (XR_SUCCEEDED(xrCreateReferenceSpace(_session, &spaceInfo, &newSpace))) {
         xrDestroySpace(_stageSpace);
         _stageSpace = newSpace;
+        _environmentRaycaster.invalidate();
+        if (_arSession) _arSession->setBaseSpace(newSpace);
         ALOGV("recenterTracking: recentered (yaw=%.2f rad)", yaw);
     } else {
         ALOGE("recenterTracking: xrCreateReferenceSpace failed");
@@ -1085,9 +1102,15 @@ void VROSceneRendererOpenXR::pollEvents() {
                 handleSessionStateChange(stateEvent);
                 break;
             }
-            case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
-                ALOGV("Reference space change pending — content may shift");
+            case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: {
+                auto *change = reinterpret_cast<XrEventDataReferenceSpaceChangePending *>(&event);
+                if (change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) {
+                    _environmentInvalidUntil = change->changeTime;
+                    _environmentRaycaster.invalidate();
+                    ALOGV("Local reference space change: invalidated session marker epoch");
+                }
                 break;
+            }
             case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
                 ALOGE("Instance loss pending — shutting down");
                 _running = false;
@@ -1192,6 +1215,9 @@ void VROSceneRendererOpenXR::renderFrame() {
         (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) &&
         (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT);
 
+    if (!viewsValid || !frameState.shouldRender) {
+        _environmentRaycaster.update(_session, _stageSpace, frameState.predictedDisplayTime, false, {});
+    }
     if (viewsValid && frameState.shouldRender) {
         // ── Prepare the Viro renderer (once per frame, before any eye render) ─
         // Use the left eye pose/fov to drive scene-level preparation (culling,
@@ -1235,6 +1261,12 @@ void VROSceneRendererOpenXR::renderFrame() {
             _inputController->onProcess(_session, _stageSpace,
                                          frameState.predictedDisplayTime,
                                          _renderer->getCamera());
+        }
+
+        if (_inputController && _renderer && _renderer->hasRenderContext()) {
+            _environmentRaycaster.update(_session, _stageSpace, frameState.predictedDisplayTime,
+                _sessionState == XR_SESSION_STATE_FOCUSED && frameState.predictedDisplayTime >= _environmentInvalidUntil,
+                _inputController->getEnvironmentRays(_renderer->getCamera()));
         }
 
         for (uint32_t eye = 0; eye < 2; ++eye) {

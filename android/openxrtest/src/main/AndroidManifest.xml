@@ -4,6 +4,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <uses-permission android:name="com.oculus.permission.USE_SCENE" />
+    <uses-permission android:name="horizonos.permission.USE_ANCHOR_API" />
+    <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false" />
     <!-- Quest VR requirements -->
     <uses-feature android:name="android.hardware.vr.headtracking"
         android:required="true" android:version="1" />
@@ -19,6 +22,16 @@
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
         android:allowBackup="false">
 
+        <activity android:name=".SpatialRaycastActivity" android:label="Viro Surface Test"
+            android:screenOrientation="landscape" android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <meta-data android:name="com.oculus.vr.focusaware" android:value="true" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="com.oculus.intent.category.VR" />
+            </intent-filter>
+        </activity>
         <activity
             android:name=".MainActivity"
             android:screenOrientation="landscape"

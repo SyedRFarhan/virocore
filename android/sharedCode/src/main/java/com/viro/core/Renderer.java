@@ -118,6 +118,21 @@ public class Renderer {
     public void recenterTracking() { nativeRecenterTracking(mNativeRef); }
 
     /** Enable or disable XR_FB_passthrough mixed-reality mode (Quest 3 / Quest Pro only). */
+    public void configureEnvironmentRaycast(boolean enabled, float maxDistance, float updateHz) {
+        nativeConfigureEnvironmentRaycast(mNativeRef, enabled, maxDistance, updateHz);
+    }
+    public boolean requestSpatialQuery(int id, long ns, long epoch, float ox, float oy, float oz, float dx, float dy, float dz) {
+        return nativeRequestSpatialQuery(mNativeRef, id, ns, epoch, ox, oy, oz, dx, dy, dz);
+    }
+    public String takeSpatialQuery(int id) { return nativeTakeSpatialQuery(mNativeRef, id); }
+    private native boolean nativeRequestSpatialQuery(long ref, int id, long ns, long epoch, float ox, float oy, float oz, float dx, float dy, float dz);
+    private native String nativeTakeSpatialQuery(long ref, int id);
+    public String getEnvironmentRaycastSnapshot(int source) {
+        return nativeGetEnvironmentRaycastSnapshot(mNativeRef, source);
+    }
+    private native void nativeConfigureEnvironmentRaycast(long ref, boolean enabled, float distance, float hz);
+    private native String nativeGetEnvironmentRaycastSnapshot(long ref, int source);
+
     public void setPassthroughEnabled(boolean enabled) {
         nativeSetPassthroughEnabled(mNativeRef, enabled);
     }
