@@ -115,6 +115,10 @@ private:
     VROUniform *_aoUniform;
     VROUniform *_alphaCutoffUniform;
     VROUniform *_emissiveColorUniform;
+    VROUniform *_textureTransformUniform;
+    VROUniform *_emissiveTextureTransformUniform;
+    VROUniform *_normalScaleUniform;
+    VROUniform *_aoStrengthUniform;
 
     VROUniform *_normalMatrixUniform;
     VROUniform *_modelMatrixUniform;

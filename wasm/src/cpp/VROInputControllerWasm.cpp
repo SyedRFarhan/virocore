@@ -54,9 +54,45 @@ void VROInputControllerWasm::onScreenTouch(int action, float x, float y) {
     } else if (action == 2) {
         VROInputControllerBase::onButtonEvent(ViroCardBoard::ViewerButton,
                                               VROEventDelegate::ClickState::ClickUp);
+    } else if (action == 3) {
+        VROInputControllerBase::cancelButtonEvent(ViroCardBoard::ViewerButton);
     }
     // action == 1 (move): the hit node is refreshed above; drag/hover
     // propagation via onMove is a follow-up once components consume it.
+}
+
+// The start hit-tests at the midpoint and starts the gesture in one call:
+// updateOrientation replaces the hit with the gaze ray every frame.
+void VROInputControllerWasm::onPinch(int state, float scale, float x, float y) {
+    if (state == VROEventDelegate::PinchState::PinchStart) {
+        if (_viewportWidth == 0 || _viewportHeight == 0) {
+            return;
+        }
+        VROInputControllerBase::updateHitNode(_latestCamera, _latestCamera.getPosition(), calculateCameraRay(x, y));
+    }
+    VROInputControllerBase::onPinch(ViroCardBoard::InputSource::Controller, scale,
+                                    (VROEventDelegate::PinchState) state);
+}
+
+void VROInputControllerWasm::onRotate(int state, float radians, float x, float y) {
+    if (state == VROEventDelegate::RotateState::RotateStart) {
+        if (_viewportWidth == 0 || _viewportHeight == 0) {
+            return;
+        }
+        VROInputControllerBase::updateHitNode(_latestCamera, _latestCamera.getPosition(), calculateCameraRay(x, y));
+    }
+    VROInputControllerBase::onRotate(ViroCardBoard::InputSource::Controller, radians,
+                                     (VROEventDelegate::RotateState) state);
+}
+
+void VROInputControllerWasm::setPointerHover(float x, float y) {
+    _pointerHover = true;
+    _pointerX = x;
+    _pointerY = y;
+}
+
+void VROInputControllerWasm::clearPointerHover() {
+    _pointerHover = false;
 }
 
 void VROInputControllerWasm::updateScreenTouch(int touchAction) {
@@ -69,8 +105,14 @@ void VROInputControllerWasm::updateOrientation(const VROCamera &camera) {
     VROQuaternion rotation = camera.getRotation();
     VROVector3f controllerForward = rotation.getMatrix().multiply(kBaseForward);
 
-    // Perform hit test
-    VROInputControllerBase::updateHitNode(camera, camera.getPosition(), controllerForward);
+    // Perform hit test. Re-cast every frame, not only on mouse moves, so the
+    // hover follows a camera that moves under a still mouse. Fuse reads the
+    // same hit, so on desktop it follows the mouse too.
+    VROVector3f hitRay = controllerForward;
+    if (_pointerHover && _viewportWidth > 0 && _viewportHeight > 0) {
+        hitRay = calculateCameraRay(_pointerX, _pointerY);
+    }
+    VROInputControllerBase::updateHitNode(camera, camera.getPosition(), hitRay);
 
     // Process orientation and update delegates
     VROInputControllerBase::onMove(ViroCardBoard::InputSource::Controller, camera.getPosition(), rotation, controllerForward);

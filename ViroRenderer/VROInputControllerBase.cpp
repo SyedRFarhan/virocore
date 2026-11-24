@@ -26,6 +26,7 @@
 #include "VROInputControllerBase.h"
 #include "VROTime.h"
 #include "VROPortal.h"
+#include "VROMaterial.h"
 
 static bool sSceneBackgroundAdd = true;
 
@@ -135,12 +136,21 @@ void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickSt
 
     // Press capture: ClickUp goes to the node that took this button's
     // ClickDown; Clicked fires only when the release still resolves there.
+    // A press and release where no node takes clicks (open space) is still a
+    // click for the controller's own delegates, as ViroController's onClick
+    // documents.
     bool completed = false;
-    if (clickState == VROEventDelegate::ClickUp && lastClicked != nullptr) {
-        completed = (focusedNode == lastClicked);
-        if (!completed) {
-            focusedNode = lastClicked;
-            pos.clear();
+    if (clickState == VROEventDelegate::ClickUp) {
+        bool pressed = _pressedSources.erase(source) > 0;
+        if (lastClicked != nullptr) {
+            completed = (focusedNode == lastClicked);
+            if (!completed) {
+                focusedNode = lastClicked;
+                completed = _releaseCompletesPress;
+                pos = completed ? _pressPositionsBySource[source] : std::vector<float>();
+            }
+        } else {
+            completed = pressed && focusedNode == nullptr;
         }
     }
 
@@ -156,7 +166,7 @@ void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickSt
             for (std::shared_ptr<VROEventDelegate> delegate : _delegates){
                 delegate->onClick(source, focusedNode, VROEventDelegate::ClickState::Clicked, pos);
             }
-            if (focusedNode->getEventDelegate()) {
+            if (focusedNode != nullptr && focusedNode->getEventDelegate()) {
                 focusedNode->getEventDelegate()->onClick(source, focusedNode,
                                                          VROEventDelegate::ClickState::Clicked,
                                                          pos);
@@ -172,6 +182,8 @@ void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickSt
         }
     } else if (clickState == VROEventDelegate::ClickDown){
         lastClicked = focusedNode;
+        _pressedSources.insert(source);
+        _pressPositionsBySource[source] = pos;
 
         // A second button on a ray that is already dragging neither restarts
         // its drag (the frozen hit would re-seed it with a stale offset) nor
@@ -180,7 +192,7 @@ void VROInputControllerBase::onButtonEvent(int source, VROEventDelegate::ClickSt
         if (getDraggedObject(ray) != nullptr) {
             return;
         }
-        // A button with no ray of its own (e.g. a shared BackButton) resolves
+        // A button with no ray of its own (e.g. BackButton) resolves
         // against the legacy hit and would start an unowned drag, which every
         // ray moves. Never let one start alongside another drag.
         if (!sourceAware && isDragging()) {
@@ -533,49 +545,80 @@ VROVector3f VROInputControllerBase::getDragPositionFixedToPlane(const std::share
     return drag->_originalDraggedNodePosition + draggedOffset;
 }
 
+void VROInputControllerBase::cancelButtonEvent(int source) {
+    int ray = rayForSource(source);
+    bool sourceAware = _hitResultsBySource.count(ray) > 0;
+    std::shared_ptr<VRONode> &lastClicked = sourceAware
+        ? _lastClickedNodesBySource[source]
+        : _lastClickedNode;
+    if (_pressedSources.erase(source) == 0 && lastClicked == nullptr) {
+        return;
+    }
+    std::shared_ptr<VRONode> node = lastClicked;
+    lastClicked = nullptr;
+    std::vector<float> pos;
+    for (std::shared_ptr<VROEventDelegate> delegate : _delegates) {
+        delegate->onClick(source, node, VROEventDelegate::ClickState::ClickUp, pos);
+    }
+    if (node != nullptr && node->getEventDelegate()) {
+        node->getEventDelegate()->onClick(source, node, VROEventDelegate::ClickState::ClickUp, pos);
+    }
+    std::shared_ptr<VRODraggedObject> drag = getDraggedObject(ray);
+    if (drag != nullptr) {
+        endDrag(drag->_source);
+    }
+}
+
 void VROInputControllerBase::onPinch(int source, float scaleFactor, VROEventDelegate::PinchState pinchState) {
+    // The controller's own delegates hear every pinch, as they do every touch:
+    // the pinched node is null when the pinch started on nothing that takes it.
     if(pinchState == VROEventDelegate::PinchState::PinchStart) {
-        if(_hitResult == nullptr) {
-            return;
-        }
         _lastPinchScale = scaleFactor;
-        _currentPinchedNode = getNodeToHandleEvent(VROEventDelegate::EventAction::OnPinch, _hitResult->getNode());
+        _currentPinchedNode = _hitResult == nullptr ? nullptr :
+            getNodeToHandleEvent(VROEventDelegate::EventAction::OnPinch, _hitResult->getNode());
     }
     
-    if(_currentPinchedNode && pinchState == VROEventDelegate::PinchState::PinchMove) {
+    if(pinchState == VROEventDelegate::PinchState::PinchMove) {
         if(fabs(scaleFactor - _lastPinchScale) < ON_PINCH_SCALE_THRESHOLD) {
             return;
         }
     }
 
-    if(_currentPinchedNode && _currentPinchedNode->getEventDelegate()) {
-        _currentPinchedNode->getEventDelegate()->onPinch(source, _currentPinchedNode, scaleFactor, pinchState);
-        if(pinchState == VROEventDelegate::PinchState::PinchEnd) {
-            _currentPinchedNode = nullptr;
-        }
+    std::shared_ptr<VRONode> pinchedNode = _currentPinchedNode;
+    if(pinchState == VROEventDelegate::PinchState::PinchEnd) {
+        _currentPinchedNode = nullptr;
+    }
+    if(pinchedNode && pinchedNode->getEventDelegate()) {
+        pinchedNode->getEventDelegate()->onPinch(source, pinchedNode, scaleFactor, pinchState);
+    }
+    for (std::shared_ptr<VROEventDelegate> delegate : _delegates) {
+        delegate->onPinch(source, pinchedNode, scaleFactor, pinchState);
     }
 }
 
 void VROInputControllerBase::onRotate(int source, float rotationRadians, VROEventDelegate::RotateState rotateState) {
+    // As with pinch, the controller's own delegates hear every rotate.
     if(rotateState == VROEventDelegate::RotateState::RotateStart) {
-        if(_hitResult == nullptr) {
-            return;
-        }
         _lastRotation = rotationRadians;
-        _currentRotateNode = getNodeToHandleEvent(VROEventDelegate::EventAction::OnRotate, _hitResult->getNode());
+        _currentRotateNode = _hitResult == nullptr ? nullptr :
+            getNodeToHandleEvent(VROEventDelegate::EventAction::OnRotate, _hitResult->getNode());
     }
     
-    if(_currentRotateNode && rotateState == VROEventDelegate::RotateState::RotateMove) {
+    if(rotateState == VROEventDelegate::RotateState::RotateMove) {
         if(fabs(rotationRadians - _lastRotation) < ON_ROTATE_THRESHOLD) {
             return;
         }
     }
     
-    if(_currentRotateNode && _currentRotateNode->getEventDelegate()) {
-        _currentRotateNode->getEventDelegate()->onRotate(source, _currentRotateNode, rotationRadians, rotateState);
-        if(rotateState == VROEventDelegate::RotateState::RotateEnd) {
-            _currentRotateNode = nullptr;
-        }
+    std::shared_ptr<VRONode> rotatedNode = _currentRotateNode;
+    if(rotateState == VROEventDelegate::RotateState::RotateEnd) {
+        _currentRotateNode = nullptr;
+    }
+    if(rotatedNode && rotatedNode->getEventDelegate()) {
+        rotatedNode->getEventDelegate()->onRotate(source, rotatedNode, rotationRadians, rotateState);
+    }
+    for (std::shared_ptr<VROEventDelegate> delegate : _delegates) {
+        delegate->onRotate(source, rotatedNode, rotationRadians, rotateState);
     }
 }
 
@@ -616,6 +659,16 @@ VROInputControllerBase::getHitResultForSource(int source) const {
         return it->second;
     }
     return _hitResult;
+}
+
+bool VROInputControllerBase::getSourceRay(int source, VROVector3f *origin, VROVector3f *forward) const {
+    auto it = _lastKnownPoseBySource.find(rayForSource(source));
+    if (it == _lastKnownPoseBySource.end()) {
+        return false;
+    }
+    *origin = it->second.position;
+    *forward = it->second.forward;
+    return true;
 }
 
 void VROInputControllerBase::onControllerStatus(int source, VROEventDelegate::ControllerStatus status){
@@ -812,18 +865,48 @@ VROHitTestResult VROInputControllerBase::hitTest(const VROCamera &camera, VROVec
     std::vector<VROHitTestResult> nodeResults = sceneRootNode->hitTest(camera, origin, ray, boundsOnly);
     results.insert(results.end(), nodeResults.begin(), nodeResults.end());
 
-    // Sort and get the closest node
-    std::sort(results.begin(), results.end(), [](VROHitTestResult a, VROHitTestResult b) {
-        return a.getDistance() < b.getDistance();
+    // The hit drawn on top wins, which with renderingOrder is not always the nearest. Take
+    // the hits in draw order, nearest last within one renderingOrder, and skip one that
+    // reads depth behind an earlier node that writes it. A node with depth reads off is
+    // drawn over everything before it, and what comes after it counts as in front of it,
+    // since bounding boxes cannot place a panel's layers a centimetre apart. A node that
+    // ignores events neither takes the hit nor hides one.
+    std::sort(results.begin(), results.end(), [](const VROHitTestResult &a, const VROHitTestResult &b) {
+        int orderA = a.getNode()->getRenderingOrder();
+        int orderB = b.getNode()->getRenderingOrder();
+        if (orderA != orderB) {
+            return orderA < orderB;
+        }
+        return a.getDistance() > b.getDistance();
     });
 
-    // Return the closest hit element, if any.
-    for (int i = 0; i < results.size(); i++) {
-        if (!results[i].getNode()->getIgnoreEventHandling()) {
-            return results[i];
+    float depth = FLT_MAX;
+    const VROHitTestResult *top = nullptr;
+    for (const VROHitTestResult &result : results) {
+        std::shared_ptr<VRONode> node = result.getNode();
+        bool readsDepth = false;
+        bool writesDepth = false;
+        for (const std::shared_ptr<VROMaterial> &material : node->getGeometry()->getMaterials()) {
+            readsDepth = readsDepth || material->getReadsFromDepthBuffer();
+            writesDepth = writesDepth || material->getWritesToDepthBuffer();
         }
+        if (!readsDepth) {
+            depth = FLT_MAX;
+        } else if (result.getDistance() > depth) {
+            continue;
+        }
+        if (node->getIgnoreEventHandling()) {
+            continue;
+        }
+        if (readsDepth && writesDepth) {
+            depth = result.getDistance();
+        }
+        top = &result;
     }
-    
+    if (top) {
+        return *top;
+    }
+
     VROVector3f backgroundPosition = origin + (ray * kSceneBackgroundDistance);
     VROHitTestResult sceneBackgroundHitResult = { sceneRootNode, backgroundPosition,
                                                   kSceneBackgroundDistance, true, camera };

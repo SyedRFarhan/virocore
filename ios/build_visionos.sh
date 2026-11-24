@@ -31,6 +31,7 @@ xcodebuild \
   -target ViroKitVisionOS \
   -sdk xros \
   -configuration "$CONFIGURATION" \
+  -jobs "${VIRO_BUILD_JOBS:-4}" \
   CONFIGURATION_BUILD_DIR="$BUILD_DIR/$CONFIGURATION-xros" \
   build
 
@@ -41,6 +42,7 @@ xcodebuild \
   -target ViroKitVisionOS \
   -sdk xrsimulator \
   -configuration "$CONFIGURATION" \
+  -jobs "${VIRO_BUILD_JOBS:-4}" \
   CONFIGURATION_BUILD_DIR="$BUILD_DIR/$CONFIGURATION-xrsimulator" \
   build
 
@@ -192,7 +194,7 @@ VENDORED_LIBS=(
   "bullet/%s/libLinearMath.a"
   "bullet/%s/libBulletCollision.a"
   "bullet/%s/libBulletDynamics.a"
-  # ReactVisionCCA, built by reactvisioncca/scripts/build_ios.sh with RVCCA_BUILD_VISIONOS=1.
+  # Spatial (libreactvisioncca), built by spatial/scripts/build_ios.sh with RVCCA_BUILD_VISIONOS=1.
   # Not optional here the way it is on iOS: VROColocationSession.o lives in this target and is
   # pulled into every link by -ObjC, so without these slices an app fails to link on a symbol
   # it never asked for.

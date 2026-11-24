@@ -149,6 +149,12 @@ public:
      */
     void onControllerStatus(int source, VROEventDelegate::ControllerStatus status);
     void onButtonEvent(int source, VROEventDelegate::ClickState clickAction);
+    /*
+     Ends this source's press without completing a click: its node hears ClickUp
+     and never Clicked, and a drag it started ends. For a touch that turns into a
+     two-finger gesture after the first finger already pressed.
+     */
+    void cancelButtonEvent(int source);
     void onTouchpadEvent(int source, VROEventDelegate::TouchState touchAction, float lastKnownX, float lastKnownY);
     
     /*
@@ -172,7 +178,23 @@ public:
      */
     void notifyCameraTransform(const VROCamera &camera);
 
+    /*
+     Where the ray that carries this source (see rayForSource) last pointed, in world
+     coordinates, as onMove reported it. False when that ray has never moved. A click
+     that hits nothing reports no position, so this is how a caller learns where it
+     was aimed. Render thread only.
+     */
+    bool getSourceRay(int source, VROVector3f *origin, VROVector3f *forward) const;
+
 protected:
+
+    /*
+     Set by a touch controller around a ClickUp that ends a tap (a short press
+     that barely moved): a release that no longer resolves to the pressed node,
+     because the node moved away, still completes the click on it, with the
+     press's hit position.
+     */
+    bool _releaseCompletesPress = false;
     
     virtual std::shared_ptr<VROInputPresenter> createPresenter(std::shared_ptr<VRODriver> driver) {
         perror("Error: Derived class should create a presenter for BaseInputController to consume!");
@@ -376,7 +398,9 @@ protected:
     std::shared_ptr<VROScene> _scene;
 
     /*
-     Returns the hit test result for the closest node that was hit.
+     Returns the hit test result for the node drawn on top, which with renderingOrder is not
+     always the nearest (see the definition), or a hit on the scene background when nothing
+     takes it.
      */
     VROHitTestResult hitTest(const VROCamera &camera, VROVector3f origin, VROVector3f ray, bool boundsOnly);
 
@@ -411,6 +435,15 @@ private:
      multiple pointers are active simultaneously.
      */
     std::map<int, std::shared_ptr<VRONode>> _lastClickedNodesBySource;
+
+    /*
+     Sources whose ClickDown has not been released yet, including a press where
+     no node takes clicks, which the last clicked node cannot record.
+     */
+    std::set<int> _pressedSources;
+
+    // Hit position of each source's ClickDown, for a click completed by a tap.
+    std::map<int, std::vector<float>> _pressPositionsBySource;
 
     /*
      Last known that was successfully hovered upon.

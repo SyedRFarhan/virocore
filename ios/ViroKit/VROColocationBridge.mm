@@ -46,10 +46,18 @@ bool parseMatrixCsv(NSString *csv, VROMatrix4f *out) {
 + (void)setStudioSessionBaseUrl:(NSString *)baseUrl
                     accessToken:(NSString *)accessToken
                       clientTag:(NSString *)clientTag {
+    [self setStudioSessionBaseUrl:baseUrl accessToken:accessToken clientTag:clientTag functionRegion:nil];
+}
+
++ (void)setStudioSessionBaseUrl:(NSString *)baseUrl
+                    accessToken:(NSString *)accessToken
+                      clientTag:(NSString *)clientTag
+                 functionRegion:(NSString *)functionRegion {
     VROReactVisionAuth::get().setSession(
-        std::string(baseUrl.UTF8String     ?: ""),
-        std::string(accessToken.UTF8String ?: ""),
-        std::string(clientTag.UTF8String   ?: ""));
+        std::string(baseUrl.UTF8String        ?: ""),
+        std::string(accessToken.UTF8String    ?: ""),
+        std::string(clientTag.UTF8String      ?: ""),
+        std::string(functionRegion.UTF8String ?: ""));
 }
 
 + (void)setCloudAnchorProjectId:(NSString *)projectId {
@@ -84,6 +92,10 @@ bool parseMatrixCsv(NSString *csv, VROMatrix4f *out) {
     VROColocationSession::get().leave();
 }
 
+- (void)setAccessToken:(NSString *)accessToken {
+    VROColocationSession::get().setAccessToken(std::string(accessToken.UTF8String ?: ""));
+}
+
 - (void)setLocalPoseCsv:(NSString *)csv {
     VROMatrix4f m;
     if (!parseMatrixCsv(csv, &m)) return;
@@ -97,6 +109,11 @@ bool parseMatrixCsv(NSString *csv, VROMatrix4f *out) {
 - (NSString *)localPeerId {
     return [NSString stringWithUTF8String:
             VROColocationSession::get().localPeerId().c_str()] ?: @"";
+}
+
+- (NSString *)deviceId {
+    return [NSString stringWithUTF8String:
+            VROColocationSession::deviceId().c_str()] ?: @"";
 }
 
 - (NSArray<VROColocationPeerInfo *> *)peers {
