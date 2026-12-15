@@ -164,6 +164,8 @@ VROSceneWeb::VROSceneWeb(std::string canvasSelector, int width, int height) :
     bool colorBufferFloat = emscripten_webgl_enable_extension(_context, "EXT_color_buffer_float");
     pinfo("EXT_color_buffer_float supported: %d", colorBufferFloat);
 
+    _floatLinearSupported = emscripten_webgl_enable_extension(_context, "OES_texture_float_linear");
+
     _driver = std::make_shared<VRODriverOpenGLWasm>();
     _driver->setColorBufferFloatSupported(colorBufferFloat);
     _inputController = std::make_shared<VROInputControllerWasm>(_driver);
@@ -237,6 +239,7 @@ void VROSceneWeb::buildEmptyScene() {
 void VROSceneWeb::initAR() {
     _arSession = std::make_shared<VROARSessionWeb>();
     _arSession->run();
+    _arSession->setOcclusionMode(_occlusionMode);
     _hasARPose = false;
     _lastARRotation = VROMatrix4f::identity();
 }
@@ -326,8 +329,18 @@ void VROSceneWeb::drawFrame() {
     _frame++;
 }
 
+bool VROSceneWeb::setOcclusionMode(VROOcclusionMode mode) {
+    bool supported = mode != VROOcclusionMode::PeopleOnly;
+    _occlusionMode = supported ? mode : VROOcclusionMode::Disabled;
+    if (_arSession) {
+        _arSession->setOcclusionMode(_occlusionMode);
+    }
+    return supported;
+}
+
 void VROSceneWeb::drawFrameAR(VROViewport viewport) {
     _arSession->setViewport(viewport);
+    _arSession->uploadDepthMap(_driver, _floatLinearSupported);
     std::unique_ptr<VROARFrame> &frame = _arSession->updateFrame();
     const std::shared_ptr<VROARCamera> camera = frame->getCamera();
 
@@ -401,6 +414,18 @@ void VROSceneWeb::drawFrameAR(VROViewport viewport) {
     VROMatrix4f rotation = _hasARPose ? _lastARRotation : VROMatrix4f::identity();
 
     _inputController->setRenderState(_renderer->getLookAtMatrix(), projection, _width, _height);
+
+    // Before prepareFrame, as on iOS (VROViewAR.mm): the shader each material
+    // gets this frame depends on whether occlusion is on.
+    VROOcclusionMode occlusionMode = _arSession->getOcclusionMode();
+    std::shared_ptr<VROTexture> depthTexture;
+    if (occlusionMode != VROOcclusionMode::Disabled) {
+        depthTexture = frame->getDepthTexture();
+    }
+    _renderer->setOcclusionMode(occlusionMode);
+    _renderer->setDepthTexture(depthTexture);
+    _renderer->setDepthTextureTransform(frame->getDepthTextureTransform());
+    _renderer->setDepthIsMonocular(depthTexture != nullptr && _arSession->isDepthEstimated());
 
     _renderer->prepareFrame(_frame, viewport, fov, rotation, projection, _driver);
     glViewport(viewport.getX(), viewport.getY(), viewport.getWidth(), viewport.getHeight());
@@ -2820,6 +2845,45 @@ static void viroARSetCameraIntrinsics(float fx, float fy, float cx, float cy,
     if (session) session->setCameraIntrinsics(fx, fy, cx, cy, width, height);
 }
 
+// How real surfaces hide the scene's content, by native's prop names: "depthBased"
+// hides what lies behind the depth map, "depthOnly" takes depth without hiding
+// anything, and anything else is off. False for a mode the web cannot do
+// ("peopleOnly"), which is off too.
+static bool viroARSetOcclusionMode(std::string mode) {
+    if (!sScene) return false;
+    if (mode == "depthBased") return sScene->setOcclusionMode(VROOcclusionMode::DepthBased);
+    if (mode == "depthOnly") return sScene->setOcclusionMode(VROOcclusionMode::DepthOnly);
+    if (mode == "peopleOnly") return sScene->setOcclusionMode(VROOcclusionMode::PeopleOnly);
+    return sScene->setOcclusionMode(VROOcclusionMode::Disabled);
+}
+
+// The depth of the camera image on screen: a Float32Array of width * height
+// metres along the camera's forward axis, row 0 at the top, 0 where nothing was
+// measured. It covers the whole image at its own resolution. estimated is true
+// for a model's guess, which the occlusion shader gives no tolerance. The map is
+// copied here and reaches the GPU with the next frame, so a map can be replaced
+// as often as the host likes. False (and no change) without an AR session or
+// when the array's length is not width * height.
+static bool viroARSetDepthMap(emscripten::val metres, int width, int height, bool estimated) {
+    if (!sScene) return false;
+    std::shared_ptr<VROARSessionWeb> session = sScene->getARSession();
+    if (!session || width <= 0 || height <= 0) return false;
+    size_t count = (size_t) width * (size_t) height;
+    if (metres["length"].as<size_t>() != count) return false;
+
+    float *buffer = session->prepareDepthMap(width, height);
+    emscripten::val(emscripten::typed_memory_view(count, buffer)).call<void>("set", metres);
+    session->commitDepthMap(estimated);
+    return true;
+}
+
+// Forget the depth map: nothing is hidden until the next one.
+static void viroARClearDepthMap() {
+    if (!sScene) return;
+    std::shared_ptr<VROARSessionWeb> session = sScene->getARSession();
+    if (session) session->clearDepthMap();
+}
+
 EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("initViroScene", &initViroScene);
     emscripten::function("setViroSceneSize", &setViroSceneSize);
@@ -3001,6 +3065,9 @@ EMSCRIPTEN_BINDINGS(viro_web) {
     emscripten::function("viroARSetCameraBackground", &viroARSetCameraBackground);
     emscripten::function("viroARSetCameraImageSize", &viroARSetCameraImageSize);
     emscripten::function("viroARSetCameraIntrinsics", &viroARSetCameraIntrinsics);
+    emscripten::function("viroARSetOcclusionMode", &viroARSetOcclusionMode);
+    emscripten::function("viroARSetDepthMap", &viroARSetDepthMap);
+    emscripten::function("viroARClearDepthMap", &viroARClearDepthMap);
 }
 
 // The module has no work to do at startup — JS calls initViroScene() once the

@@ -21,6 +21,7 @@
 #include "emscripten.h"
 #include "emscripten/html5.h"
 #include "VROMatrix4f.h"
+#include "VROARSession.h" // VROOcclusionMode
 
 class VRORenderer;
 class VROInputControllerWasm;
@@ -74,6 +75,11 @@ public:
     void initAR();
     std::shared_ptr<VROARSessionWeb> getARSession();
 
+    // How real surfaces hide the scene's content. Kept here, not only on the
+    // session, so it can be set before initAR and outlives a session restart.
+    // False for a mode the web cannot do; occlusion is then off.
+    bool setOcclusionMode(VROOcclusionMode mode);
+
     // Build a hardcoded spinning cube demo (smoke test; not used by the bridge).
     void buildCubeScene();
 
@@ -105,6 +111,9 @@ private:
     // one this session. A dropout holds it instead of snapping to identity.
     VROMatrix4f _lastARRotation;
     bool _hasARPose = false;
+    VROOcclusionMode _occlusionMode = VROOcclusionMode::Disabled;
+    // Whether float textures (the depth map) can be sampled with a linear filter.
+    bool _floatLinearSupported = false;
     // Screen-space surface that draws the live camera feed behind the scene.
     // Created lazily on the first AR frame; its diffuse is the JS-uploaded texture.
     std::shared_ptr<VROSurface> _cameraBackground;
