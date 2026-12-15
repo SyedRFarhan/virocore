@@ -3,9 +3,11 @@
 # Phase 0 — build the web library/module target (viro_web).
 #
 # Prereqs:
-#   1. Install emsdk 3.x/4.x and activate it:
+#   1. Install emsdk 5.0.2 and activate it. It is what the published 3.2.3 binary was
+#      built with: the same source gives a byte-identical viro-web.js. 7.0.0 fails in
+#      protobuf (repeated_field.h: no member named 'fill' in namespace 'std').
 #        git clone https://github.com/emscripten-core/emsdk.git
-#        cd emsdk && ./emsdk install latest && ./emsdk activate latest
+#        cd emsdk && ./emsdk install 5.0.2 && ./emsdk activate 5.0.2
 #   2. Source the environment so $EMSDK / emcmake are on PATH:
 #        source /path/to/emsdk/emsdk_env.sh
 #
