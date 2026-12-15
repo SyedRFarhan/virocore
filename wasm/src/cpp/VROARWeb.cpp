@@ -7,6 +7,11 @@
 #include "VROARPointCloud.h"
 #include "VROARHitTestResult.h"
 #include "VROARAnchor.h"
+#include "VROData.h"
+#include "VRODriver.h"
+#include "VROTexture.h"
+#include "VROTextureSubstrate.h"
+#include "VROOpenGL.h"
 #include "VROFieldOfView.h"
 #include "VROMath.h"
 #include <algorithm>
@@ -78,6 +83,14 @@ std::vector<std::shared_ptr<VROARHitTestResult>> VROARFrameWeb::hitTestRay(
     return {};
 }
 
+int VROARFrameWeb::getDepthImageWidth() const {
+    return _depthTexture ? _depthTexture->getWidth() : 0;
+}
+
+int VROARFrameWeb::getDepthImageHeight() const {
+    return _depthTexture ? _depthTexture->getHeight() : 0;
+}
+
 #pragma mark - Session
 
 VROARSessionWeb::VROARSessionWeb()
@@ -109,6 +122,70 @@ void VROARSessionWeb::setCameraIntrinsics(float fx, float fy, float cx, float cy
     _camera->setIntrinsics(fx, fy, cx, cy);
 }
 
+float *VROARSessionWeb::prepareDepthMap(int width, int height) {
+    if (width <= 0 || height <= 0) {
+        return nullptr;
+    }
+    if (width != _depthWidth || height != _depthHeight) {
+        // The old texture has the wrong size; uploadDepthMap makes a new one.
+        _depthTexture = nullptr;
+        _depthWidth = width;
+        _depthHeight = height;
+        _depthMap.assign((size_t) width * (size_t) height, 0.0f);
+    }
+    return _depthMap.data();
+}
+
+void VROARSessionWeb::commitDepthMap(bool estimated) {
+    _depthEstimated = estimated;
+    _depthDirty = !_depthMap.empty();
+}
+
+void VROARSessionWeb::clearDepthMap() {
+    _depthTexture = nullptr;
+    _depthMap.clear();
+    _depthWidth = _depthHeight = 0;
+    _depthEstimated = false;
+    _depthDirty = false;
+}
+
+void VROARSessionWeb::uploadDepthMap(std::shared_ptr<VRODriver> driver, bool linearFilter) {
+    if (!_depthDirty) {
+        return;
+    }
+    _depthDirty = false;
+
+    if (_depthTexture) {
+        // updateR32FData binds behind the driver's back, and VRODriverOpenGL skips
+        // a bind it believes is already in place; leave GL as the driver knows it.
+        GLint unit = GL_TEXTURE0, bound = 0;
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+        _depthTexture->getSubstrate(0, driver, true)->updateR32FData(_depthMap.data(),
+                                                                     _depthWidth, _depthHeight);
+        glBindTexture(GL_TEXTURE_2D, (GLuint) bound);
+        glActiveTexture((GLenum) unit);
+        return;
+    }
+    std::vector<std::shared_ptr<VROData>> data = {
+        std::make_shared<VROData>(_depthMap.data(), (int) (_depthMap.size() * sizeof(float)),
+                                  VRODataOwnership::Copy) };
+    _depthTexture = std::make_shared<VROTexture>(VROTextureType::Texture2D,
+                                                 VROTextureFormat::R32F,
+                                                 VROTextureInternalFormat::R32F,
+                                                 false, // not sRGB
+                                                 VROMipmapMode::None,
+                                                 data, _depthWidth, _depthHeight,
+                                                 std::vector<uint32_t>());
+    // WebGL2 samples a float texture with a linear filter as black unless
+    // OES_texture_float_linear is on, and black is "nothing measured".
+    VROFilterMode filter = linearFilter ? VROFilterMode::Linear : VROFilterMode::Nearest;
+    _depthTexture->setMinificationFilter(filter);
+    _depthTexture->setMagnificationFilter(filter);
+    _depthTexture->prewarm(driver);
+}
+
 void VROARSessionWeb::resetSession(bool resetTracking, bool removeAnchors) {
     if (removeAnchors) {
         _anchors.clear();
@@ -119,9 +196,21 @@ std::unique_ptr<VROARFrame> &VROARSessionWeb::updateFrame() {
     _frameCounter += 1;
     // Rebuild the frame each call with the latest injected pose/anchors. The
     // camera shared_ptr is stable, so its pose updates propagate.
+    // The depth map covers the whole camera image, so it is cropped to the
+    // viewport exactly as the image is (getView), or it would not line up with
+    // what is drawn. Both count from the top left; the occlusion shader flips
+    // gl_FragCoord to that before it applies this.
+    VROMatrix4f depthTransform;
+    if (_depthTexture) {
+        VROARCameraWeb::View view = _camera->getView(_viewport);
+        depthTransform[0] = 1 - 2 * view.trimU;
+        depthTransform[5] = 1 - 2 * view.trimV;
+        depthTransform[12] = view.trimU;
+        depthTransform[13] = view.trimV;
+    }
     _currentFrame = std::unique_ptr<VROARFrame>(new VROARFrameWeb(
         _camera, _frameCounter, _orientation, _anchors,
-        std::make_shared<VROARPointCloud>()));
+        std::make_shared<VROARPointCloud>(), _depthTexture, depthTransform));
     return _currentFrame;
 }
 

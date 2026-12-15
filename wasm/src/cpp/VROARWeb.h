@@ -24,6 +24,7 @@
 #include "VROCameraTexture.h" // VROCameraOrientation
 
 class VROARPointCloud;
+class VRODriver;
 class VROTexture;
 class VROARAnchor;
 
@@ -94,9 +95,12 @@ public:
     VROARFrameWeb(std::shared_ptr<VROARCamera> camera, double timestamp,
                   VROCameraOrientation orientation,
                   std::vector<std::shared_ptr<VROARAnchor>> anchors,
-                  std::shared_ptr<VROARPointCloud> pointCloud)
+                  std::shared_ptr<VROARPointCloud> pointCloud,
+                  std::shared_ptr<VROTexture> depthTexture,
+                  VROMatrix4f depthTextureTransform)
         : _camera(camera), _timestamp(timestamp), _orientation(orientation),
-          _anchors(std::move(anchors)), _pointCloud(pointCloud) {}
+          _anchors(std::move(anchors)), _pointCloud(pointCloud),
+          _depthTexture(depthTexture), _depthTextureTransform(depthTextureTransform) {}
     virtual ~VROARFrameWeb() {}
 
     double getTimestamp() const override { return _timestamp; }
@@ -117,12 +121,21 @@ public:
     }
     std::shared_ptr<VROARPointCloud> getPointCloud() override { return _pointCloud; }
 
+    std::shared_ptr<VROTexture> getDepthTexture() override { return _depthTexture; }
+    bool hasDepthData() const override { return _depthTexture != nullptr; }
+    int getDepthImageWidth() const override;
+    int getDepthImageHeight() const override;
+    /** Viewport UV (top-left origin) to depth map UV; see VROARSessionWeb::setDepthMap. */
+    VROMatrix4f getDepthTextureTransform() const override { return _depthTextureTransform; }
+
 private:
     std::shared_ptr<VROARCamera> _camera;
     double _timestamp;
     VROCameraOrientation _orientation;
     std::vector<std::shared_ptr<VROARAnchor>> _anchors;
     std::shared_ptr<VROARPointCloud> _pointCloud;
+    std::shared_ptr<VROTexture> _depthTexture;
+    VROMatrix4f _depthTextureTransform;
 };
 
 #pragma mark - Session
@@ -141,6 +154,26 @@ public:
     /** Real intrinsics for the projection; see VROARCameraWeb::setIntrinsics. */
     void setCameraIntrinsics(float fx, float fy, float cx, float cy,
                              float w, float h);
+
+    /**
+     A buffer of width x height floats for the host to write the next depth map
+     into, row 0 at the top. Follow it with commitDepthMap. Null for a size that
+     is not positive.
+
+     The map holds metres along the camera's forward axis (not along the pixel's
+     ray), 0 where nothing was measured: what ARKit's sceneDepth holds. It covers
+     the whole camera image, at any resolution and the right way up for it.
+     */
+    float *prepareDepthMap(int width, int height);
+    /** The buffer is written. estimated: a model's guess, not a measurement. */
+    void commitDepthMap(bool estimated);
+    void clearDepthMap();
+    bool isDepthEstimated() const { return _depthEstimated; }
+    /**
+     Put the latest depth map on the GPU, if it is not there yet. One texture
+     serves every map of the same size. Call on the GL thread, before updateFrame.
+     */
+    void uploadDepthMap(std::shared_ptr<VRODriver> driver, bool linearFilter);
 
     // --- VROARSession ---
     void run() override { _running = true; }
@@ -181,6 +214,12 @@ public:
     void setWorldOrigin(VROMatrix4f relativeTransform) override {}
     void setVideoQuality(VROVideoQuality quality) override {}
     void setVisionModel(std::shared_ptr<VROVisionModel> visionModel) override {}
+    // Occlusion needs depth maps from the host; until one arrives nothing hides.
+    bool isOcclusionSupported() const override { return true; }
+    bool isOcclusionModeSupported(VROOcclusionMode mode) const override {
+        // PeopleOnly needs a person segmentation, which nothing supplies on web.
+        return mode != VROOcclusionMode::PeopleOnly;
+    }
 
     const std::vector<std::shared_ptr<VROARAnchor>> &getAnchors() const { return _anchors; }
 
@@ -189,6 +228,11 @@ private:
     std::shared_ptr<VROARCameraWeb> _camera;
     std::shared_ptr<VROTexture> _background;
     std::vector<std::shared_ptr<VROARAnchor>> _anchors;
+    std::vector<float> _depthMap;
+    int _depthWidth = 0, _depthHeight = 0;
+    bool _depthEstimated = false;
+    bool _depthDirty = false;
+    std::shared_ptr<VROTexture> _depthTexture;
     VROViewport _viewport;
     VROCameraOrientation _orientation;
     bool _running;
