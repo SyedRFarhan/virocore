@@ -126,6 +126,27 @@ public:
       return false;
     }
     void setVideoQuality(VROVideoQuality quality);
+
+    /*
+     The camera formats this phone offers world tracking, one dictionary each: id, width,
+     height, framesPerSecond, captureDeviceType (the lens), videoHDRSupported and
+     recommendedForHighResolutionCapture. Empty on the simulator.
+     */
+    static NSArray<NSDictionary *> *getSupportedVideoFormats();
+
+    /*
+     Choose one of those formats by its id. It then wins over setVideoQuality(), also when the
+     configuration is rebuilt. nil, an empty id, or one this phone does not have goes back to
+     the video quality.
+     */
+    void setVideoFormatId(NSString *formatId);
+
+    /*
+     Whether a chosen format is in use, and the format the session is configured with
+     (nil when there is none to report).
+     */
+    bool hasChosenVideoFormat() const;
+    NSDictionary *getActiveVideoFormat() const;
     void setVisionModel(std::shared_ptr<VROVisionModel> visionModel);
 
     /*
@@ -621,6 +642,16 @@ private:
     ARWorldMap *_capturedWorldMap;
 
     void updateTrackingType(VROTrackingType trackingType);
+
+    /*
+     The app's chosen video format (see setVideoFormatId) and the last video quality asked
+     for, to go back to.
+     */
+    NSString *_chosenVideoFormatId = nil;
+    VROVideoQuality _videoQuality = VROVideoQuality::High;
+    bool _videoQualityRequested = false;
+    ARVideoFormat *findChosenVideoFormat() const;
+    void forgetChosenVideoFormat(NSException *reason);
     void initializeMonocularDepthEstimator(NSString *modelPath);
     void loadMonocularDepthEstimatorAsync();
     static NSString *bundledMonocularDepthModelPath();

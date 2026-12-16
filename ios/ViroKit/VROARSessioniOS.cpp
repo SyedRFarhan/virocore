@@ -468,6 +468,12 @@ void VROARSessioniOS::updateTrackingType(VROTrackingType trackingType) {
       }
     }
 
+    // The app's own choice, always one of supportedVideoFormats, so the guard above holds.
+    ARVideoFormat *chosenFormat = findChosenVideoFormat();
+    if (chosenFormat) {
+      config.videoFormat = chosenFormat;
+    }
+
     if (@available(iOS 14.0, *)) {
       config.frameSemantics = (ARFrameSemantics)computeNeededFrameSemantics();
     }
@@ -490,6 +496,7 @@ void VROARSessioniOS::run() {
     // Fall back to running without an explicit videoFormat.
     pinfo("ARSession runWithConfiguration threw %s: %s — retrying without videoFormat",
           e.name.UTF8String, e.reason.UTF8String);
+    _chosenVideoFormatId = nil;
     if ([_sessionConfiguration isKindOfClass:[ARWorldTrackingConfiguration class]]) {
       ((ARWorldTrackingConfiguration *)_sessionConfiguration).videoFormat =
           ARWorldTrackingConfiguration.supportedVideoFormats.lastObject;
@@ -506,6 +513,16 @@ void VROARSessioniOS::run() {
 }
 
 void VROARSessioniOS::rerunIfRunning() {
+  if (!_sessionPaused && hasChosenVideoFormat()) {
+    // A format that ARKit refuses next to the session's other settings (depth, mesh) must
+    // not take the app down: go back to the video quality.
+    @try {
+      [_session runWithConfiguration:_sessionConfiguration];
+    } @catch (NSException *e) {
+      forgetChosenVideoFormat(e);
+    }
+    return;
+  }
   if (!_sessionPaused) {
     [_session runWithConfiguration:_sessionConfiguration];
   }
@@ -560,7 +577,111 @@ void VROARSessioniOS::setAutofocus(bool enabled) {
 #endif
 }
 
+// "AVCaptureDeviceTypeBuiltInWideAngleCamera:1920x1440@60", with "#2" and so on when ARKit
+// lists formats that differ in nothing else.
+static NSArray<NSString *> *videoFormatIds(NSArray<ARVideoFormat *> *formats) {
+  NSMutableArray<NSString *> *ids = [NSMutableArray new];
+  NSCountedSet<NSString *> *seen = [NSCountedSet new];
+  for (ARVideoFormat *format in formats) {
+    NSString *formatId = [NSString stringWithFormat:@"%@:%.0fx%.0f@%ld", format.captureDeviceType,
+                          format.imageResolution.width, format.imageResolution.height,
+                          (long)format.framesPerSecond];
+    [seen addObject:formatId];
+    NSUInteger count = [seen countForObject:formatId];
+    [ids addObject:count > 1 ? [formatId stringByAppendingFormat:@"#%lu", (unsigned long)count] : formatId];
+  }
+  return ids;
+}
+
+static NSDictionary *describeVideoFormat(ARVideoFormat *format, NSString *formatId) {
+  return @{
+    @"id" : formatId,
+    @"width" : @(format.imageResolution.width),
+    @"height" : @(format.imageResolution.height),
+    @"framesPerSecond" : @(format.framesPerSecond),
+    @"captureDeviceType" : format.captureDeviceType,
+    @"videoHDRSupported" : @(format.isVideoHDRSupported),
+    @"recommendedForHighResolutionCapture" : @(format.isRecommendedForHighResolutionFrameCapturing)
+  };
+}
+
+NSArray<NSDictionary *> *VROARSessioniOS::getSupportedVideoFormats() {
+  NSArray<ARVideoFormat *> *formats = ARWorldTrackingConfiguration.supportedVideoFormats;
+  NSArray<NSString *> *ids = videoFormatIds(formats);
+  NSMutableArray<NSDictionary *> *described = [NSMutableArray new];
+  for (NSUInteger i = 0; i < formats.count; i++) {
+    [described addObject:describeVideoFormat(formats[i], ids[i])];
+  }
+  return described;
+}
+
+ARVideoFormat *VROARSessioniOS::findChosenVideoFormat() const {
+  if (_chosenVideoFormatId == nil) {
+    return nil;
+  }
+  NSArray<ARVideoFormat *> *formats = ARWorldTrackingConfiguration.supportedVideoFormats;
+  NSUInteger index = [videoFormatIds(formats) indexOfObject:_chosenVideoFormatId];
+  return index == NSNotFound ? nil : formats[index];
+}
+
+bool VROARSessioniOS::hasChosenVideoFormat() const {
+  return findChosenVideoFormat() != nil;
+}
+
+void VROARSessioniOS::forgetChosenVideoFormat(NSException *reason) {
+  pwarn("VROARSession: ARKit refused video format %s (%s), going back to the video quality",
+        [_chosenVideoFormatId UTF8String], [reason.reason UTF8String] ?: "no reason given");
+  _chosenVideoFormatId = nil;
+  setVideoQuality(_videoQuality);
+}
+
+void VROARSessioniOS::setVideoFormatId(NSString *formatId) {
+  NSString *chosen = formatId.length > 0 ? [formatId copy] : nil;
+  if (chosen == _chosenVideoFormatId || [chosen isEqualToString:_chosenVideoFormatId]) {
+    return;
+  }
+  bool hadChoice = hasChosenVideoFormat();
+  _chosenVideoFormatId = chosen;
+  ARVideoFormat *format = findChosenVideoFormat();
+  if (format) {
+    if ([_sessionConfiguration isKindOfClass:[ARWorldTrackingConfiguration class]]) {
+      ((ARWorldTrackingConfiguration *)_sessionConfiguration).videoFormat = format;
+      rerunIfRunning();
+    }
+    return;
+  }
+  if (chosen) {
+    pwarn("VROARSession: this phone has no video format %s, using the video quality", [chosen UTF8String]);
+  }
+  if (hadChoice && _videoQualityRequested) {
+    setVideoQuality(_videoQuality);
+  }
+}
+
+NSDictionary *VROARSessioniOS::getActiveVideoFormat() const {
+  if (![_sessionConfiguration isKindOfClass:[ARWorldTrackingConfiguration class]]) {
+    return nil;
+  }
+  // What ARKit runs with, which a resume from a world map can make differ from ours.
+  ARConfiguration *running = _session.configuration;
+  ARVideoFormat *active = [running isKindOfClass:[ARWorldTrackingConfiguration class]]
+      ? ((ARWorldTrackingConfiguration *)running).videoFormat
+      : ((ARWorldTrackingConfiguration *)_sessionConfiguration).videoFormat;
+  NSArray<ARVideoFormat *> *formats = ARWorldTrackingConfiguration.supportedVideoFormats;
+  if (!active) {
+    return nil;
+  }
+  NSUInteger index = [formats indexOfObject:active];
+  return describeVideoFormat(active, index == NSNotFound ? videoFormatIds(@[ active ]).firstObject
+                                                         : videoFormatIds(formats)[index]);
+}
+
 void VROARSessioniOS::setVideoQuality(VROVideoQuality quality) {
+  _videoQuality = quality;
+  _videoQualityRequested = true;
+  if (hasChosenVideoFormat()) {
+    return; // already in the configuration, and it wins
+  }
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 110300
   if (@available(iOS 11.3, *)) {
     if ([_sessionConfiguration
@@ -798,9 +919,7 @@ void VROARSessioniOS::onWorldMeshEnabled(bool enabled) {
       pinfo("VROARSession: scene reconstruction OFF (runtime toggle) — mesh anchors will be removed");
     }
     // Reconfiguring without a reset preserves tracking and the world map.
-    if (!_sessionPaused) {
-      [_session runWithConfiguration:_sessionConfiguration];
-    }
+    rerunIfRunning();
   }
 #endif
 }

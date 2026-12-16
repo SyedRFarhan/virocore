@@ -36,6 +36,16 @@
 #import "VROTextureSubstrate.h"
 #import "VROChoreographer.h"
 #import "VRORenderTarget.h"
+#import "VROCameraFrameRenderer.h"
+#include <algorithm>
+#include <atomic>
+#include <memory>
+
+// Video bit rate when the caller asks for none.
+static const int kVROViewDefaultVideoBitrate = 11000000;
+
+// Camera frames being drawn or encoded before new ones are skipped.
+static const int kVROViewMaxPendingCameraFrames = 2;
 
 
 @interface VROViewRecorder () {
@@ -75,6 +85,20 @@
     std::shared_ptr<VROViewRecorderRTTDelegate> _rttDelegate;
     GLKView *_view;  // Strong reference - cycle broken via clearView in deleteGL
     std::pair<int, int> _videoOutputDimensions;
+
+    // Settings for the next recording, see setVideoBitrate:burnInObjects:.
+    int _videoBitrate;
+    bool _burnInObjects;
+
+    // A take without burned-in objects: camera frames are drawn and encoded on their own
+    // queue, because drawing one blocks and the main thread drives the AR view.
+    VROCameraFrameProvider _cameraFrameProvider;
+    bool _recordingCameraFrames;
+    dispatch_queue_t _cameraFrameQueue;
+    CIContext *_cameraFrameContext;
+    std::shared_ptr<std::atomic<int>> _pendingCameraFrames;
+    NSTimeInterval _firstCameraFrameTime;
+    NSTimeInterval _lastCameraFrameTime;
 }
 
 @end
@@ -96,6 +120,9 @@
         _videoOutputDimensions = std::make_pair(-1, -1);
         _overwrittenAudioFilePath = nil;
         _gifFps = 10; // limit GIF fps to 10
+        _videoBitrate = 0;
+        _burnInObjects = true;
+        _recordingCameraFrames = false;
     }
     return self;
 }
@@ -106,6 +133,18 @@
     }
     // Break retain cycle with view
     _view = nil;
+}
+
+- (void)setVideoBitrate:(int)bitrate burnInObjects:(BOOL)burnInObjects {
+    if (_isRecording) {
+        return;
+    }
+    _videoBitrate = bitrate;
+    _burnInObjects = burnInObjects;
+}
+
+- (void)setCameraFrameProvider:(VROCameraFrameProvider)provider {
+    _cameraFrameProvider = [provider copy];
 }
 
 #pragma mark - Start Recording
@@ -600,7 +639,7 @@
                                    AVVideoWidthKey : @(width),
                                    AVVideoHeightKey : @(height),
                                    AVVideoCompressionPropertiesKey:
-                                     @{AVVideoAverageBitRateKey : @(11000000),
+                                     @{AVVideoAverageBitRateKey : @(_videoBitrate > 0 ? _videoBitrate : kVROViewDefaultVideoBitrate),
                                        }
                                    };
     
@@ -634,8 +673,14 @@
         [_videoWriter cancelWriting];
         return;
     }
-    CVReturn cvStatus = CVPixelBufferPoolCreatePixelBuffer(NULL, pixelBufferPool, &_videoPixelBuffer);
-    if (cvStatus != kCVReturnSuccess || !_videoPixelBuffer) {
+    _recordingCameraFrames = !_burnInObjects && _cameraFrameProvider != nil;
+    if (!_burnInObjects && !_recordingCameraFrames) {
+        NSLog(@"[Recording] This view has no camera frames; recording the rendered view");
+    }
+    // The buffer the renderer draws into; a take from camera frames has no use for it.
+    CVReturn cvStatus = _recordingCameraFrames ? kCVReturnSuccess
+                                               : CVPixelBufferPoolCreatePixelBuffer(NULL, pixelBufferPool, &_videoPixelBuffer);
+    if (cvStatus != kCVReturnSuccess || (!_recordingCameraFrames && !_videoPixelBuffer)) {
         NSLog(@"[Recording] Failed to create pixel buffer from pool (CVReturn %d)", cvStatus);
         if (_errorBlock) {
             _errorBlock(kVROViewErrorInitialization);
@@ -645,7 +690,7 @@
         return;
     }
     
-    if (!_videoTextureCache) {
+    if (!_videoTextureCache && !_recordingCameraFrames) {
         _videoTextureCache = _driver->newVideoTextureCache();
     }
     
@@ -693,6 +738,20 @@
 
     }
     
+    if (_recordingCameraFrames) {
+        if (!_cameraFrameQueue) {
+            _cameraFrameQueue = dispatch_queue_create("com.viro.recorder.cameraframes",
+                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+            _cameraFrameContext = VROCameraFrameCreateContext();
+            _pendingCameraFrames = std::make_shared<std::atomic<int>>(0);
+        }
+        _firstCameraFrameTime = 0;
+        _lastCameraFrameTime = 0;
+        _startTimeMillis = VROTimeCurrentMillis();
+        [self startRecordingTimer];
+        return;
+    }
+
     // We only need to use sRGB textures here if gamma correction is performed
     // on hardware. If gamma correction is performed in software, then the texture
     // we've received from the renderer is *already* gamma corrected. If gamma
@@ -707,13 +766,84 @@
     _rttDelegate = std::make_shared<VROViewRecorderRTTDelegate>(self, texture, _renderer, _driver);
     _renderer->getChoreographer()->setRenderToTextureDelegate(_rttDelegate);
 
+    [self startRecordingTimer];
+}
+
+- (void)startRecordingTimer {
     _isRecording = YES;
     _isFirstRecordingFrame = YES;
     _videoLoopTimer = [NSTimer timerWithTimeInterval:0.025 target:self selector:@selector(recordFrame) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:_videoLoopTimer forMode:NSRunLoopCommonModes];
 }
 
+/*
+ One camera frame of a take without burned-in objects. Frames keep their own capture times,
+ counted from the first one, which is where the sound starts too.
+ */
+- (void)recordCameraFrame {
+    if (_pendingCameraFrames->load() >= kVROViewMaxPendingCameraFrames) {
+        return;
+    }
+    VROCameraFrame frame = { NULL, 0, kCGImagePropertyOrientationUp, 1.0f };
+    if (!_cameraFrameProvider(&frame) || !frame.image) {
+        return;
+    }
+    if (_isFirstRecordingFrame) {
+        _isFirstRecordingFrame = false;
+        _firstCameraFrameTime = frame.timestamp;
+        _startTimeMillis = VROTimeCurrentMillis();
+    } else if (frame.timestamp <= _lastCameraFrameTime) {
+        CVPixelBufferRelease(frame.image); // the camera has no new frame yet
+        return;
+    }
+    _lastCameraFrameTime = frame.timestamp;
+
+    CMTime time = CMTimeMakeWithSeconds(frame.timestamp - _firstCameraFrameTime, 1000000);
+    AVAssetWriter *writer = _videoWriter;
+    AVAssetWriterInput *input = _videoWriterInput;
+    AVAssetWriterInputPixelBufferAdaptor *adaptor = _videoWriterPixelBufferAdaptor;
+    CIContext *context = _cameraFrameContext;
+    CIImage *overlay = _addWatermark ? _resizedWatermarkImage : nil;
+    std::shared_ptr<std::atomic<int>> pending = _pendingCameraFrames;
+    (*pending)++;
+    dispatch_async(_cameraFrameQueue, ^{
+        @autoreleasepool {
+            BOOL failed = NO;
+            CVPixelBufferRef output = NULL;
+            if (writer.status != AVAssetWriterStatusWriting) {
+                failed = YES;
+            } else if (input.readyForMoreMediaData &&
+                       CVPixelBufferPoolCreatePixelBuffer(NULL, adaptor.pixelBufferPool, &output) == kCVReturnSuccess) {
+                // A frame that cannot be drawn, or that the encoder has no room for, is skipped.
+                if (VROCameraFrameRender(context, frame.image, frame.orientation, frame.zoom, overlay, output)) {
+                    failed = ![adaptor appendPixelBuffer:output withPresentationTime:time];
+                }
+            }
+            if (output) {
+                CVPixelBufferRelease(output);
+            }
+            CVPixelBufferRelease(frame.image);
+            (*pending)--;
+            if (failed) {
+                NSLog(@"[Recording] record camera frame failed: %@", writer.error.localizedDescription ?: @"unknown error");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    // Once, and not for a recording that has ended in the meantime.
+                    if (self->_videoWriter == writer && [self->_videoLoopTimer isValid]) {
+                        [self stopVideoRecordingWithError:kVROViewErrorUnknown];
+                    }
+                });
+            }
+        }
+    });
+}
+
 - (void)recordFrame {
+    if (_recordingCameraFrames) {
+        if (_isRecording) {
+            [self recordCameraFrame];
+        }
+        return;
+    }
     if (_isRecording) {
         if ([_videoWriterInput isReadyForMoreMediaData]) {
             double elapsedTime;
@@ -815,6 +945,14 @@
         [_videoLoopTimer invalidate];
     }
     
+    // Let the camera frames under way reach the writer before it is closed.
+    double endTimeMillis = VROTimeCurrentMillis() - _startTimeMillis;
+    if (_recordingCameraFrames) {
+        dispatch_sync(_cameraFrameQueue, ^{});
+        endTimeMillis = std::max(endTimeMillis, (_lastCameraFrameTime - _firstCameraFrameTime) * 1000.0 + 1.0);
+        _recordingCameraFrames = false;
+    }
+    
     // Turn off RTT in the choreographer
     _renderer->getChoreographer()->setRenderToTextureDelegate(nullptr);
     
@@ -832,7 +970,7 @@
         [_videoWriterInput markAsFinished];
         if (_videoWriter.status == AVAssetWriterStatusWriting) {
             // CMTime is set up to be value / timescale = seconds, so since we're in millis, timescape is 1000.
-            [_videoWriter endSessionAtSourceTime:CMTimeMake(VROTimeCurrentMillis() - _startTimeMillis, 1000)];
+            [_videoWriter endSessionAtSourceTime:CMTimeMake(endTimeMillis, 1000)];
             [_videoWriter finishWritingWithCompletionHandler:^(void) {
                 if (self->_videoWriter.status == AVAssetWriterStatusCompleted && gifSaveSuccess) {
                     if (completionHandler) {

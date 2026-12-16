@@ -420,6 +420,10 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
     [self addGestureRecognizer:tapGesture];
     
     self.viewRecorder = [[VROViewRecorder alloc] initWithView:self renderer:_renderer driver:_driver];
+    __weak VROViewAR *weakSelf = self;
+    [self.viewRecorder setCameraFrameProvider:^BOOL(VROCameraFrame *frame) {
+        return [weakSelf latestCameraFrame:frame];
+    }];
 }
 
 #pragma mark Gesture handlers
@@ -633,6 +637,29 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
 }
 
 #pragma mark - Recording and Screenshots
+
+- (void)setVideoRecordingBitrate:(int)bitrate burnInObjects:(BOOL)burnInObjects {
+    [self.viewRecorder setVideoBitrate:bitrate burnInObjects:burnInObjects];
+}
+
+- (BOOL)latestCameraFrame:(VROCameraFrame *)frame {
+    std::shared_ptr<VROARSessioniOS> session = std::dynamic_pointer_cast<VROARSessioniOS>(_arSession);
+    ARFrame *current = session ? session->getARSession().currentFrame : nil;
+    if (!current || !current.capturedImage) {
+        return NO;
+    }
+    // The same turn and zoom as takeHighResolutionPhoto, so a take frames what was on screen.
+    switch ([self currentInterfaceOrientation]) {
+        case UIInterfaceOrientationLandscapeRight:     frame->orientation = kCGImagePropertyOrientationUp; break;
+        case UIInterfaceOrientationLandscapeLeft:      frame->orientation = kCGImagePropertyOrientationDown; break;
+        case UIInterfaceOrientationPortraitUpsideDown: frame->orientation = kCGImagePropertyOrientationLeft; break;
+        default:                                       frame->orientation = kCGImagePropertyOrientationRight; break;
+    }
+    frame->zoom = session->getRenderZoom();
+    frame->timestamp = current.timestamp;
+    frame->image = CVPixelBufferRetain(current.capturedImage);
+    return YES;
+}
 
 - (void)startVideoRecording:(NSString *)fileName
            saveToCameraRoll:(BOOL)saveToCamera
@@ -1036,6 +1063,11 @@ static inline VROMatrix4f viroGLConvTransform(VROMatrix4f t) {
                     }
                     if (@available(iOS 13.4, *)) {
                         config.sceneReconstruction = currentWorldConfig.sceneReconstruction;
+                    }
+                    // A video format the app chose survives the resume; without one,
+                    // this configuration keeps ARKit's own, as before.
+                    if (sessioniOS->hasChosenVideoFormat()) {
+                        config.videoFormat = currentWorldConfig.videoFormat;
                     }
                     NSLog(@"[ViroAR] Copied configuration settings from existing config");
                 } else {

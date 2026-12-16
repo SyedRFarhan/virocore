@@ -70,6 +70,12 @@ enum class VROCameraPosition;
 - (void)setARSessionDelegate:(std::shared_ptr<VROARSessionDelegate>)delegate;
 
 /*
+ Settings for the video recordings that start after this call; see
+ VROViewRecorder's setVideoBitrate:burnInObjects:.
+ */
+- (void)setVideoRecordingBitrate:(int)bitrate burnInObjects:(BOOL)burnInObjects;
+
+/*
  Manually overrides renderer's viewport parameters with a different width and
  height, instead of using the dimensions of the underlying GLView. Note that
  this only affects dimenions used for the rendering pipeline.

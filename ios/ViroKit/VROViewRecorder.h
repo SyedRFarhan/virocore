@@ -34,6 +34,7 @@
 #endif
 #import <AVFoundation/AVFoundation.h>
 #import <Photos/Photos.h>
+#import <ImageIO/ImageIO.h>
 #import <memory>
 #import "VRORenderToTextureDelegate.h"
 
@@ -63,6 +64,22 @@ static NSString *const kVROViewTempVideoSuffix = @"-temp.mp4";
 static NSString *const kVROViewVideoSuffix = @".mp4";
 static NSString *const kVROViewGifSuffix = @".gif";
 
+
+/*
+ A raw camera frame for a take without burned-in objects. `image` comes retained and
+ belongs to the caller; `timestamp` is the frame's own capture time in seconds.
+ */
+struct VROCameraFrame {
+    CVPixelBufferRef image;
+    NSTimeInterval timestamp;
+    CGImagePropertyOrientation orientation; // turns the sensor image upright in the interface
+    float zoom;                             // the render zoom on screen, 1 = none
+};
+
+/*
+ Fills in the latest camera frame, or returns NO when there is none. Called on the main thread.
+ */
+typedef BOOL (^VROCameraFrameProvider)(VROCameraFrame *frame);
 
 class VROViewRecorderRTTDelegate : public VRORenderToTextureDelegate {
 public:
@@ -119,6 +136,17 @@ private:
  withCompletionHandler:(VROViewWriteMediaFinishBlock)completionHandler;
 - (void)lockPixelBuffer;
 - (void)setUseMicrophone:(BOOL)useMicrophone;
+
+/*
+ Settings for the recordings that start after this call; ignored while one is running.
+
+ bitrate: video bits per second, 0 for the default (11 Mbps).
+ burnInObjects: YES (the default) records the rendered view. NO records the camera frames from
+ the camera frame provider instead, framed as on screen and with the same sound, so nothing the
+ scene draws is in the video. A view without a provider always records the rendered view.
+ */
+- (void)setVideoBitrate:(int)bitrate burnInObjects:(BOOL)burnInObjects;
+- (void)setCameraFrameProvider:(VROCameraFrameProvider)provider;
 
 /*
  Manually overrides video recording parameters with a different width and
