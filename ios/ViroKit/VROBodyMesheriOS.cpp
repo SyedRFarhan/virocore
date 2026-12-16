@@ -45,8 +45,6 @@
 #define VRO_BODY_MESHER_MODEL_A12 BODYMESH
 #define VRO_BODY_MESHER_MODEL_A11 BODYMESH
 
-#import "bodymesh.h"
-
 static bool kTestResampling = false;
 static const float kConfidenceThreshold = 0.15;
 static const float kInitialDampeningPeriodMs = 125;
@@ -64,22 +62,27 @@ VROBodyMesheriOS::~VROBodyMesheriOS() {
 bool VROBodyMesheriOS::initBodyTracking(VROCameraPosition position,
                                         std::shared_ptr<VRODriver> driver) {
     
-    MLModel *model;
+    MLModel *model = nil;
     VRODeviceUtil *device = [[VRODeviceUtil alloc] init];
     bool A12 = [device isBionicA12];
     
     if (A12) {
 #if VRO_BODY_MESHER_MODEL_A12==BODYMESH
         pinfo("Loading body meshing model");
-        model = [[[bodymesh alloc] init] model];
+        model = VROVisionEngine::loadBundledModel(@"bodymesh");
 #endif
     } else {
 #if VRO_BODY_MESHER_MODEL_A11==BODYMESH
         pinfo("Loading body meshing model");
-        model = [[[bodymesh alloc] init] model];
+        model = VROVisionEngine::loadBundledModel(@"bodymesh");
 #endif
     }
     
+    if (!model) {
+        NSLog(@"[Viro] Body meshing is off: its model is not in this build.");
+        return false;
+    }
+
     NSString *uvmapName = @"vbml_m";
     
     _uvTexcoords = loadNumpyArray(uvmapName, @"texcoords");
@@ -132,7 +135,8 @@ double VROBodyMesheriOS::getDampeningPeriodMs() const {
 }
 
 void VROBodyMesheriOS::startBodyTracking() {
-    _isTracking = true;
+    // Without a model there is nothing to run, see initBodyTracking.
+    _isTracking = _visionEngine != nullptr;
 }
 
 void VROBodyMesheriOS::stopBodyTracking() {

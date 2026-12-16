@@ -46,9 +46,6 @@
 #define VRO_BODY_TRACKER_MODEL_A12 HOURGLASS_2_1_T
 #define VRO_BODY_TRACKER_MODEL_A11 HOURGLASS_2_1_DS_T
 
-#import "hourglass_2_1.h"
-#import "hourglass_2_1_t.h"
-#import "hourglass_2_1_ds_t.h"
 
 static const float kConfidenceThreshold = 0.15;
 static const float kInitialDampeningPeriodMs = 125;
@@ -104,31 +101,36 @@ VROBodyTrackeriOS::~VROBodyTrackeriOS() {
 bool VROBodyTrackeriOS::initBodyTracking(VROCameraPosition position,
                                          std::shared_ptr<VRODriver> driver) {
 
-    MLModel *model;
+    MLModel *model = nil;
     VRODeviceUtil *device = [[VRODeviceUtil alloc] init];
     bool A12 = [device isBionicA12];
     
     if (A12) {
 #if VRO_BODY_TRACKER_MODEL_A12==HOURGLASS_2_1
         pinfo("Loading HG_2-1 body tracking model");
-        model = [[[hourglass_2_1 alloc] init] model];
+        model = VROVisionEngine::loadBundledModel(@"hourglass_2_1");
 #elif VRO_BODY_TRACKER_MODEL_A12==HOURGLASS_2_1_T
         pinfo("Loading HG_2-1-T body tracking model");
-        model = [[[hourglass_2_1_t alloc] init] model];
+        model = VROVisionEngine::loadBundledModel(@"hourglass_2_1_t");
 #endif
     } else {
 #if VRO_BODY_TRACKER_MODEL_A11==HOURGLASS_2_1
         pinfo("Loading HG_2-1 body tracking model");
-        model = [[[hourglass_2_1 alloc] init] model];
+        model = VROVisionEngine::loadBundledModel(@"hourglass_2_1");
 #elif VRO_BODY_TRACKER_MODEL_A11==HOURGLASS_2_1_T
         pinfo("Loading HG_2-1-T body tracking model");
-        model = [[[hourglass_2_1_t alloc] init] model];
+        model = VROVisionEngine::loadBundledModel(@"hourglass_2_1_t");
 #elif VRO_BODY_TRACKER_MODEL_A11==HOURGLASS_2_1_DS_T
         pinfo("Loading HG_2-1-T-ds body tracking model");
-        model = [[[hourglass_2_1_ds_t alloc] init] model];
+        model = VROVisionEngine::loadBundledModel(@"hourglass_2_1_ds_t");
 #endif
     }
     
+    if (!model) {
+        NSLog(@"[Viro] Body tracking is off: its model is not in this build.");
+        return false;
+    }
+
     _visionEngine = std::make_shared<VROVisionEngine>(model, 256, position, VROCropAndScaleOption::Viro_RegionOfInterest);
     std::shared_ptr<VROVisionEngineDelegate> delegate = std::dynamic_pointer_cast<VROVisionEngineDelegate>(shared_from_this());
     passert (delegate != nullptr);
@@ -152,7 +154,8 @@ double VROBodyTrackeriOS::getDampeningPeriodMs() const {
 }
 
 void VROBodyTrackeriOS::startBodyTracking() {
-    _isTracking = true;
+    // Without a model there is nothing to run, see initBodyTracking.
+    _isTracking = _visionEngine != nullptr;
 }
 
 void VROBodyTrackeriOS::stopBodyTracking() {

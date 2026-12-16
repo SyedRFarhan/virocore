@@ -78,6 +78,12 @@ public:
 class API_AVAILABLE(ios(11.0)) VROVisionEngine : public std::enable_shared_from_this<VROVisionEngine> {
 public:
     
+    /*
+     Load <name>.mlmodelc from the framework or else from the app's main bundle. Returns nil,
+     with a line in the log, when neither has it: this fork ships without the body models.
+     */
+    static MLModel *loadBundledModel(NSString *name);
+    
     VROVisionEngine(MLModel *model, int imageSize, VROCameraPosition position,
                     VROCropAndScaleOption cropAndScaleOption);
     virtual ~VROVisionEngine();

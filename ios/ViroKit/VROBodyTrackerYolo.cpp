@@ -59,15 +59,9 @@ bool VROBodyTrackerYolo::initBodyTracking(VROCameraPosition position,
                                           std::shared_ptr<VRODriver> driver) {
     
     
-    _model = nullptr;//[[[model_yolo_mpii alloc] init] model];
-    _coreMLModel =  nullptr; //[VNCoreMLModel modelForMLModel:_model error:nil];
-    _visionRequest = [[VNCoreMLRequest alloc] initWithModel:_coreMLModel
-                                          completionHandler:(VNRequestCompletionHandler)^(VNRequest *request, NSError *error) {
-                      processVisionResults(request, error);
-                      }];
-    _visionRequest.imageCropAndScaleOption = VNImageCropAndScaleOptionScaleFill;
-    
-    return true;
+    // The YOLO model was never part of this repository, and Vision does not take a nil model.
+    NSLog(@"[Viro] YOLO body tracking is off: its model is not in this build.");
+    return false;
 }
 
 void VROBodyTrackerYolo::startBodyTracking() {
@@ -79,6 +73,9 @@ void VROBodyTrackerYolo::stopBodyTracking() {
 }
 
 void VROBodyTrackerYolo::update(const VROARFrame *frame) {
+    if (!_visionRequest) {
+        return; // no model, see initBodyTracking
+    }
     const VROARFrameiOS *frameiOS = dynamic_cast<const VROARFrameiOS *>(frame);
     
     CVPixelBufferRef cameraImage = frameiOS->getImage();

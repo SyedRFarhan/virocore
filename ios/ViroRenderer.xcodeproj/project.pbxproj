@@ -626,14 +626,11 @@
 		8FAE18CC1EE79D880021C7BB /* VROARCameraiOS.h in Headers */ = {isa = PBXBuildFile; fileRef = 8FAE18CA1EE79D880021C7BB /* VROARCameraiOS.h */; };
 		8FAE23C71CE3F61300E98B47 /* VROGeometrySubstrateOpenGL.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8FB659181CD839DC00D036EB /* VROGeometrySubstrateOpenGL.cpp */; };
 		8FAE23C81CE3F61700E98B47 /* VROMaterialSubstrateOpenGL.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8FB6591C1CD839FC00D036EB /* VROMaterialSubstrateOpenGL.cpp */; };
-		8FAE50442228D46D0043220B /* hourglass_2_1.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 8FAE50432228D46D0043220B /* hourglass_2_1.mlmodel */; };
 		8FAE504722298DCD0043220B /* VROPoseFilterEuro.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8FAE504522298DCD0043220B /* VROPoseFilterEuro.cpp */; };
 		8FAE504822298DCD0043220B /* VROPoseFilterEuro.h in Headers */ = {isa = PBXBuildFile; fileRef = 8FAE504622298DCD0043220B /* VROPoseFilterEuro.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		8FAE504C222C3CD40043220B /* DeviceList.plist in Resources */ = {isa = PBXBuildFile; fileRef = 8FAE5049222C3CD40043220B /* DeviceList.plist */; };
 		8FAE504E222C3CD40043220B /* VRODeviceUtil.h in Headers */ = {isa = PBXBuildFile; fileRef = 8FAE504A222C3CD40043220B /* VRODeviceUtil.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		8FAE5050222C3CD40043220B /* VRODeviceUtil.m in Sources */ = {isa = PBXBuildFile; fileRef = 8FAE504B222C3CD40043220B /* VRODeviceUtil.m */; };
-		8FAE5054222C6BF10043220B /* hourglass_2_1_ds_t.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 8FAE5052222C6BF10043220B /* hourglass_2_1_ds_t.mlmodel */; };
-		8FAE5056222C6BF10043220B /* hourglass_2_1_t.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 8FAE5053222C6BF10043220B /* hourglass_2_1_t.mlmodel */; };
 		8FAE505A2238881E0043220B /* VROAVCaptureController.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8FAE50582238881D0043220B /* VROAVCaptureController.cpp */; };
 		8FAE505C2238881E0043220B /* VROAVCaptureController.h in Headers */ = {isa = PBXBuildFile; fileRef = 8FAE50592238881D0043220B /* VROAVCaptureController.h */; };
 		8FAE5063223AED530043220B /* VROOneEuroFilter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8FAE5061223AED510043220B /* VROOneEuroFilter.cpp */; };
@@ -677,7 +674,6 @@
 		8FC542842295D98700D2AFBB /* VROBodyMesheriOS.h in Headers */ = {isa = PBXBuildFile; fileRef = 8FC542822295D98700D2AFBB /* VROBodyMesheriOS.h */; };
 		8FC542872296144F00D2AFBB /* VROVisionEngine.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8FC542852296144F00D2AFBB /* VROVisionEngine.cpp */; };
 		8FC542882296144F00D2AFBB /* VROVisionEngine.h in Headers */ = {isa = PBXBuildFile; fileRef = 8FC542862296144F00D2AFBB /* VROVisionEngine.h */; settings = {ATTRIBUTES = (Public, ); }; };
-		8FC5428B2297297300D2AFBB /* bodymesh.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = 8FC5428A2297297300D2AFBB /* bodymesh.mlmodel */; };
 		8FC5428D22972E1700D2AFBB /* VROBodyMesher.h in Headers */ = {isa = PBXBuildFile; fileRef = 8FC5428C22972E0D00D2AFBB /* VROBodyMesher.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		8FC542912297497C00D2AFBB /* VROBodyMesherTest.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8FC5428F2297497C00D2AFBB /* VROBodyMesherTest.cpp */; };
 		8FC542922297497C00D2AFBB /* VROBodyMesherTest.h in Headers */ = {isa = PBXBuildFile; fileRef = 8FC542902297497C00D2AFBB /* VROBodyMesherTest.h */; };
@@ -5171,7 +5167,6 @@
 				8FD06F211E832760003D3BC4 /* VROCameraTextureiOS.cpp in Sources */,
 				A5A10756212D51EB008B2DFB /* openbsd-reallocarray.c in Sources */,
 				A5DA443821B0BDC000F86923 /* VROIKTest.cpp in Sources */,
-				8FAE5056222C6BF10043220B /* hourglass_2_1_t.mlmodel in Sources */,
 				8F828EFA1FAF83840068159E /* VROARImperativeSession.cpp in Sources */,
 				8F705DF01E8D5337008BE8F8 /* VROThreadRestricted.cpp in Sources */,
 				8F2C7AFF21ECCE5300B8A154 /* VROImagePreprocessor.cpp in Sources */,
@@ -5187,7 +5182,6 @@
 				8FD4DF021C18ED2C003DC425 /* VROTextureSubstrateMetal.cpp in Sources */,
 				8FCE921F1F44E99900C699D5 /* VROShaderFactory.cpp in Sources */,
 				8A99E6D01EF1B95800712D79 /* VROARScene.cpp in Sources */,
-				8FAE5054222C6BF10043220B /* hourglass_2_1_ds_t.mlmodel in Sources */,
 				8F3C75161FB608B60054639C /* VROSceneController.cpp in Sources */,
 				8FCB10241DD544E800FE425C /* VROVideoTextureCacheOpenGL.cpp in Sources */,
 				8FD2A50D1F81283800E831A6 /* VRORendererTestHarness.cpp in Sources */,
@@ -5238,7 +5232,6 @@
 				E15075852F185C5700653622 /* VROARHitTestResultiOS.mm in Sources */,
 				8FD4DEFA1C18ED19003DC425 /* VROMatrix4f.cpp in Sources */,
 				8FA9D6D42226EED70003C9D2 /* VROPoseFilterBoneDistance.cpp in Sources */,
-				8FC5428B2297297300D2AFBB /* bodymesh.mlmodel in Sources */,
 				8FD4DF041C18ED30003DC425 /* VROTextureSubstrate.cpp in Sources */,
 				8FD2A53A1F813C4100E831A6 /* VROPortalTest.cpp in Sources */,
 				8FAE23C71CE3F61300E98B47 /* VROGeometrySubstrateOpenGL.cpp in Sources */,
@@ -5285,7 +5278,6 @@
 				A5DD986021C4E5D400395CA0 /* VROBodyTrackerController.cpp in Sources */,
 				8FD4DF1A1C18ED4C003DC425 /* VROScreen.cpp in Sources */,
 				8B08B430213F7B9A00196F05 /* VROBodyTrackeriOS.cpp in Sources */,
-				8FAE50442228D46D0043220B /* hourglass_2_1.mlmodel in Sources */,
 				8FB535191EB8500000E8E1A6 /* VROFBXLoader.cpp in Sources */,
 				8FD4DEFD1C18ED22003DC425 /* VROSurface.cpp in Sources */,
 				8FD2A5401F813C4100E831A6 /* VROShadowTest.cpp in Sources */,
@@ -5915,6 +5907,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 0DE1BA596BF693B5F741A9DD /* Pods-ViroKit.debug.xcconfig */;
 			buildSettings = {
+				"EXCLUDED_SOURCE_FILE_NAMES[sdk=iphonesimulator*]" = DepthAnythingV2_metric_indoor.mlmodelc;
 				ARCHS = "$(ARCHS_STANDARD)";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CURRENT_PROJECT_VERSION = 1;
@@ -6019,6 +6012,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = C379EE7048B2068DEB5BE274 /* Pods-ViroKit.release.xcconfig */;
 			buildSettings = {
+				"EXCLUDED_SOURCE_FILE_NAMES[sdk=iphonesimulator*]" = DepthAnythingV2_metric_indoor.mlmodelc;
 				ARCHS = "$(ARCHS_STANDARD)";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CURRENT_PROJECT_VERSION = 1;

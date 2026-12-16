@@ -52,6 +52,7 @@ static const int kVROViewMaxPendingCameraFrames = 2;
     
     VROViewRecordingErrorBlock _errorBlock;
     bool _isRecording;
+    bool _isStopping; // a stop is still finishing the files
     bool _isFirstRecordingFrame;
     bool _saveToCameraRoll;
     bool _addWatermark;
@@ -90,11 +91,15 @@ static const int kVROViewMaxPendingCameraFrames = 2;
     int _videoBitrate;
     bool _burnInObjects;
 
-    // A take without burned-in objects: camera frames are drawn and encoded on their own
-    // queue, because drawing one blocks and the main thread drives the AR view.
+    // Serial queue for what can wait on the GPU or the encoder: the frames of a take without
+    // burned-in objects, and the end of every take. The main thread drives the AR view and
+    // never waits for this queue, and nothing on this queue waits for the main thread.
+    dispatch_queue_t _writerQueue;
+    AVAssetWriter *_closedWriter; // the last one a stop has closed, which happens only once
+
+    // A take without burned-in objects.
     VROCameraFrameProvider _cameraFrameProvider;
     bool _recordingCameraFrames;
-    dispatch_queue_t _cameraFrameQueue;
     CIContext *_cameraFrameContext;
     std::shared_ptr<std::atomic<int>> _pendingCameraFrames;
     NSTimeInterval _firstCameraFrameTime;
@@ -123,6 +128,8 @@ static const int kVROViewMaxPendingCameraFrames = 2;
         _videoBitrate = 0;
         _burnInObjects = true;
         _recordingCameraFrames = false;
+        _writerQueue = dispatch_queue_create("com.viro.recorder.writer",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     }
     return self;
 }
@@ -278,10 +285,12 @@ static const int kVROViewMaxPendingCameraFrames = 2;
 }
 
 - (void)stopVideoRecordingWithHandler:(VROViewWriteMediaFinishBlock)completionHandler {
-    if (!_isRecording) {
+    // A second stop must leave alone the files that the first one is still finishing.
+    if (!_isRecording || _isStopping) {
         completionHandler(NO, nil, nil, kVROViewErrorAlreadyStopped);
         return;
     }
+    _isStopping = YES;
     // this block will be called once the video writer in stopRecordingV1 finishes writing the vid
     VROViewWriteMediaFinishBlock wrappedCompleteHandler = ^(BOOL success, NSURL *filepath, NSURL *gifPath, NSInteger errorCode) {
         NSURL *videoURL = [self checkAndGetTempFileURL:[self->_videoFileName stringByAppendingString:kVROViewVideoSuffix]];
@@ -310,6 +319,7 @@ static const int kVROViewMaxPendingCameraFrames = 2;
             }
             self->_saveToCameraRoll = NO;
             self->_isRecording = NO;
+            self->_isStopping = NO;
             // we're done with watermarking!
             self->_addWatermark = NO;
             self->_saveGif = NO;
@@ -739,9 +749,7 @@ static const int kVROViewMaxPendingCameraFrames = 2;
     }
     
     if (_recordingCameraFrames) {
-        if (!_cameraFrameQueue) {
-            _cameraFrameQueue = dispatch_queue_create("com.viro.recorder.cameraframes",
-                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+        if (!_cameraFrameContext) {
             _cameraFrameContext = VROCameraFrameCreateContext();
             _pendingCameraFrames = std::make_shared<std::atomic<int>>(0);
         }
@@ -771,6 +779,7 @@ static const int kVROViewMaxPendingCameraFrames = 2;
 
 - (void)startRecordingTimer {
     _isRecording = YES;
+    _isStopping = NO;
     _isFirstRecordingFrame = YES;
     _videoLoopTimer = [NSTimer timerWithTimeInterval:0.025 target:self selector:@selector(recordFrame) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:_videoLoopTimer forMode:NSRunLoopCommonModes];
@@ -806,7 +815,7 @@ static const int kVROViewMaxPendingCameraFrames = 2;
     CIImage *overlay = _addWatermark ? _resizedWatermarkImage : nil;
     std::shared_ptr<std::atomic<int>> pending = _pendingCameraFrames;
     (*pending)++;
-    dispatch_async(_cameraFrameQueue, ^{
+    dispatch_async(_writerQueue, ^{
         @autoreleasepool {
             BOOL failed = NO;
             CVPixelBufferRef output = NULL;
@@ -945,14 +954,12 @@ static const int kVROViewMaxPendingCameraFrames = 2;
         [_videoLoopTimer invalidate];
     }
     
-    // Let the camera frames under way reach the writer before it is closed.
     double endTimeMillis = VROTimeCurrentMillis() - _startTimeMillis;
     if (_recordingCameraFrames) {
-        dispatch_sync(_cameraFrameQueue, ^{});
         endTimeMillis = std::max(endTimeMillis, (_lastCameraFrameTime - _firstCameraFrameTime) * 1000.0 + 1.0);
         _recordingCameraFrames = false;
     }
-    
+
     // Turn off RTT in the choreographer
     _renderer->getChoreographer()->setRenderToTextureDelegate(nullptr);
     
@@ -966,36 +973,45 @@ static const int kVROViewMaxPendingCameraFrames = 2;
         }
     }
     
-    if (_videoWriterInput != NULL) {
-        [_videoWriterInput markAsFinished];
-        if (_videoWriter.status == AVAssetWriterStatusWriting) {
+    // Closing the writer waits for the encoder, which can take seconds when it is behind, so it
+    // happens off the main thread and after the camera frames still under way on this queue.
+    AVAssetWriter *writer = _videoWriter;
+    AVAssetWriterInput *input = _videoWriterInput;
+    NSURL *videoPath = _tempVideoFilePath;
+    NSURL *gifPath = _tempGifFilePath;
+    BOOL alreadyClosed = writer == _closedWriter;
+    _closedWriter = writer;
+    dispatch_async(_writerQueue, ^{
+        if (!input || alreadyClosed || writer.status != AVAssetWriterStatusWriting) {
+            if (completionHandler) {
+                completionHandler(NO, nil, nil, kVROViewErrorAlreadyStopped);
+            }
+            return;
+        }
+        @try {
+            [input markAsFinished];
             // CMTime is set up to be value / timescale = seconds, so since we're in millis, timescape is 1000.
-            [_videoWriter endSessionAtSourceTime:CMTimeMake(endTimeMillis, 1000)];
-            [_videoWriter finishWritingWithCompletionHandler:^(void) {
-                if (self->_videoWriter.status == AVAssetWriterStatusCompleted && gifSaveSuccess) {
-                    if (completionHandler) {
-                        completionHandler(YES, self->_tempVideoFilePath, self->_tempGifFilePath, kVROViewErrorNone);
-                    }
-                } else {
-                    if (gifSaveSuccess) {
-                        NSLog(@"[Recording] Failed writing to file: %@", self->_videoWriter.error ? [self->_videoWriter.error localizedDescription] : @"Unknown error");
-                        if (completionHandler) {
-                            completionHandler(NO, self->_tempVideoFilePath, self->_tempGifFilePath, kVROViewErrorWriteToFile);
-                        }
-                    } else {
-                        NSLog(@"[Recording] Finalizing GIF failed");
-                        if (completionHandler) {
-                            completionHandler(NO, self->_tempVideoFilePath, self->_tempGifFilePath, kVROViewErrorWriteGifToFile);
-                        }
-                    }
+            [writer endSessionAtSourceTime:CMTimeMake(endTimeMillis, 1000)];
+            [writer finishWritingWithCompletionHandler:^(void) {
+                NSInteger errorCode = kVROViewErrorNone;
+                if (!gifSaveSuccess) {
+                    NSLog(@"[Recording] Finalizing GIF failed");
+                    errorCode = kVROViewErrorWriteGifToFile;
+                } else if (writer.status != AVAssetWriterStatusCompleted) {
+                    NSLog(@"[Recording] Failed writing to file: %@", writer.error ? [writer.error localizedDescription] : @"Unknown error");
+                    errorCode = kVROViewErrorWriteToFile;
+                }
+                if (completionHandler) {
+                    completionHandler(errorCode == kVROViewErrorNone, videoPath, gifPath, errorCode);
                 }
             }];
-        } else if (completionHandler) {
-            completionHandler(NO, nil, nil, kVROViewErrorAlreadyStopped);
+        } @catch (NSException *e) {
+            NSLog(@"[Recording] Closing the video failed: %@", e.reason);
+            if (completionHandler) {
+                completionHandler(NO, videoPath, gifPath, kVROViewErrorWriteToFile);
+            }
         }
-    } else if (completionHandler) {
-        completionHandler(NO, nil, nil, kVROViewErrorAlreadyStopped);
-    }
+    });
 
     if (_videoPixelBuffer != NULL) {
         CVPixelBufferRelease(_videoPixelBuffer);

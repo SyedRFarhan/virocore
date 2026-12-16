@@ -78,7 +78,7 @@ public:
      Get the dynamic crop box used for the last render.
      */
     CGRect getDynamicCropBox() const {
-        return _visionEngine->getDynamicCropBox();
+        return _visionEngine ? _visionEngine->getDynamicCropBox() : CGRectNull;
     }
     
     /*

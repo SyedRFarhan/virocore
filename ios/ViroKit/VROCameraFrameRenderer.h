@@ -53,7 +53,8 @@ static inline CIContext *VROCameraFrameCreateContext() {
 /*
  Draws source into destination (BGRA). Overlay, when given, is already at the
  destination's size and goes on top. Blocks until the pixels are there, so call
- it off the main thread. Returns false when there is nothing to draw.
+ it off the main thread. Returns false when there is nothing to draw or
+ the GPU refuses, as it does while the app is in the background.
  */
 static inline bool VROCameraFrameRender(CIContext *context, CVPixelBufferRef source,
                                         CGImagePropertyOrientation orientation, float zoom,
@@ -76,8 +77,11 @@ static inline bool VROCameraFrameRender(CIContext *context, CVPixelBufferRef sou
     if (overlay) {
         image = [overlay imageByCompositingOverImage:image];
     }
-    [context render:image toCVPixelBuffer:destination bounds:bounds colorSpace:nil];
-    return true;
+    CIRenderDestination *target = [[CIRenderDestination alloc] initWithPixelBuffer:destination];
+    target.colorSpace = nil;
+    NSError *error = nil;
+    CIRenderTask *task = [context startTaskToRender:image toDestination:target error:&error];
+    return task && [task waitUntilCompletedAndReturnError:&error];
 }
 
 #endif /* VROCameraFrameRenderer_h */

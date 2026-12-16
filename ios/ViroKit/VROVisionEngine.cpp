@@ -78,6 +78,22 @@ static const double kRegionOfInterestRoundingEpsilon = 0.05;
 
 #pragma mark - Initialization
 
+MLModel *VROVisionEngine::loadBundledModel(NSString *name) {
+    NSBundle *framework = [NSBundle bundleWithIdentifier:@"com.viro.ViroKit"];
+    NSURL *url = [framework URLForResource:name withExtension:@"mlmodelc"]
+              ?: [[NSBundle mainBundle] URLForResource:name withExtension:@"mlmodelc"];
+    if (url) {
+        NSError *error = nil;
+        MLModel *model = [MLModel modelWithContentsOfURL:url error:&error];
+        if (!model) {
+            NSLog(@"[Viro] Could not load the model %@: %@", url.path, error.localizedDescription);
+        }
+        return model;
+    }
+    NSLog(@"[Viro] This build has no %@ model. Add %@.mlmodelc to the app to use it.", name, name);
+    return nil;
+}
+
 VROVisionEngine::VROVisionEngine(MLModel *model, int imageSize, VROCameraPosition position,
                                  VROCropAndScaleOption cropAndScaleOption) {
     _visionQueue = dispatch_queue_create("com.viro.visionQueue", DISPATCH_QUEUE_SERIAL);
