@@ -99,6 +99,12 @@ VROARSessionWeb::VROARSessionWeb()
       _running(false),
       _frameCounter(0) {
     _camera = std::make_shared<VROARCameraWeb>();
+    _pointCloud = std::make_shared<VROARPointCloud>();
+}
+
+void VROARSessionWeb::setPointCloud(std::vector<VROVector4f> points,
+                                    std::vector<uint64_t> identifiers) {
+    _pointCloud = std::make_shared<VROARPointCloud>(std::move(points), std::move(identifiers));
 }
 
 VROARSessionWeb::~VROARSessionWeb() {}
@@ -210,7 +216,7 @@ std::unique_ptr<VROARFrame> &VROARSessionWeb::updateFrame() {
     }
     _currentFrame = std::unique_ptr<VROARFrame>(new VROARFrameWeb(
         _camera, _frameCounter, _orientation, _anchors,
-        std::make_shared<VROARPointCloud>(), _depthTexture, depthTransform));
+        _pointCloud, _depthTexture, depthTransform));
     return _currentFrame;
 }
 
